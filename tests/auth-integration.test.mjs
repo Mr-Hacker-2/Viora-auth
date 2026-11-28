@@ -328,6 +328,16 @@ test('website OAuth requires explicit sign-up and verifies account state after G
   assert.equal(overview.credits.remainingBalance, 125);
   assert.equal(overview.credits.usageTracked, false, 'credit consumption is not fabricated when it is not persisted');
 
+  response = await fetch(`${base}/api/admin/discovery`, { headers: adminHeaders });
+  assert.equal(response.status, 200, 'administrators can monitor discovery jobs');
+  const discoveryOps = await response.json();
+  assert.ok(discoveryOps.worker.running && discoveryOps.accountsScanned >= 1);
+  assert.equal(/@|mock-strong/.test(JSON.stringify(discoveryOps)), false, 'the monitoring view contains no emails or findings');
+  response = await fetch(`${base}/api/admin/discovery`, { headers: { Authorization: 'Bearer ' + downFreshToken } });
+  assert.ok([401, 403].includes(response.status), 'non-administrators cannot read discovery monitoring');
+  response = await fetch(`${base}/api/admin/discovery`);
+  assert.equal(response.status, 401);
+
   response = await fetch(`${base}/api/admin/storage/summary`, { headers: adminHeaders });
   assert.equal(response.status, 200, 'storage summary is protected but available to a server-authorized admin');
   const storageSummary = await response.json();

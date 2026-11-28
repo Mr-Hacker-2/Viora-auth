@@ -984,6 +984,12 @@ async function handleAdmin(req, res, u) {
       return json(res, 200, { events: events.sort((a, b) => String(b.at).localeCompare(String(a.at))), truncated: !!token });
     } catch { return json(res, 503, { error: 'Audit records could not be read.' }); }
   }
+  if (req.method === 'GET' && path === '/api/admin/discovery') {
+    // Operations view of Personal Intelligence jobs. Counts and job metadata only: no emails, findings or discovered content.
+    if (!b2Ready()) return json(res, 503, { error: 'Private storage is not configured.' });
+    try { return json(res, 200, await intelQueue.overview({ limit: Number(u.searchParams.get('limit')) || 50 })); }
+    catch (e) { console.error('admin discovery overview failed:', e?.message || e); return json(res, 502, { error: 'Discovery job data could not be read right now.' }); }
+  }
   if (req.method === 'GET' && path === '/api/admin/health') {
     const checkedAt = new Date().toISOString();
     let storage = b2Ready() ? 'configured' : 'not_configured';
