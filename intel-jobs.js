@@ -424,5 +424,66 @@ export function createIntelQueue(opts) {
     halted = true;
   }
 
-  return { enqueue, cancel, status, acknowledge, start, shutdown, tick, runDue, recover, idle, lock, _index: index, config: cfg };
+  /** Operations view for administrators: queue depth, source health and recent jobs. Counts and job metadata only.
+      Never returns emails, findings, snippets or any discovered content; accounts appear as a short hash prefix. */
+  async function overview({ limit = 50, maxDocs = 500 } = {}) {
+    const keys = []; let token = '', truncated = false;
+    do {
+      const page = await store.listKeys('intel/', token, 1000);
+      keys.push(...page.keys.filter(isJobsKey));
+      token = page.truncated ? page.nextToken : '';
+      if (keys.length >= maxDocs) { truncated = Boolean(token) || keys.length > maxDocs; keys.length = Math.min(keys.length, maxDocs); break; }
+    } while (token);
+    const t = now(), dayAgo = t - 24 * 3600e3;
+    const out = {
+      generatedAt: iso(t), accountsScanned: keys.length, truncated,
+      worker: { running: !!timer && !halted, activeRuns: running.size, maxConcurrent: cfg.maxConcurrent, tickMs: cfg.tickMs, maxAttempts: cfg.maxAttempts, maxStartsPerHour: cfg.maxStartsPerHour },
+      active: { queued: 0, running: 0, waiting: 0, delayed: 0, stale: 0 }, autoRetryScheduled: 0,
+      last24h: { total: 0, succeeded: 0, partial: 0, failed: 0, cancelled: 0, avgDurationMs: null },
+      sources: {}, recent: []
+    };
+    let durTotal = 0, durCount = 0;
+    const all = [];
+    for (let i = 0; i < keys.length; i += 25) {
+      const docs = await Promise.all(keys.slice(i, i + 25).map(k => store.getJson(k).catch(() => null)));
+      docs.forEach((doc, n) => {
+        if (!doc || !Array.isArray(doc.jobs)) return;
+        const account = keys[i + n].slice(6, 14);
+        if (doc.autoRetryAt) out.autoRetryScheduled++;
+        for (const j of doc.jobs) all.push({ account, j });
+      });
+    }
+    for (const { account, j } of all) {
+      const created = Date.parse(j.createdAt) || 0, finished = j.finishedAt ? Date.parse(j.finishedAt) : null;
+      if (ACTIVE.has(j.status)) {
+        out.active[j.status]++;
+        if (j.delayed && j.status === 'queued') out.active.delayed++;
+        if (j.status === 'running' && (j.lease?.until || 0) < t) out.active.stale++;
+      } else if (finished && finished >= dayAgo) {
+        out.last24h.total++; out.last24h[j.status] = (out.last24h[j.status] || 0) + 1;
+        const start = j.startedAt ? Date.parse(j.startedAt) : null;
+        if (start && finished >= start) { durTotal += finished - start; durCount++; }
+      }
+      if (ACTIVE.has(j.status) || (finished && finished >= dayAgo)) {
+        for (const [id, s] of Object.entries(j.sources || {})) {
+          const row = out.sources[id] ||= { label: s.label || id, ok: 0, failed: 0, unavailable: 0, notConfigured: 0, inProgress: 0, retries: 0 };
+          if (s.status === 'ok') row.ok++; else if (s.status === 'failed') row.failed++; else if (s.status === 'unavailable') row.unavailable++;
+          else if (s.status === 'not_configured') row.notConfigured++; else row.inProgress++;
+          row.retries += Math.max(0, (s.attempts || 0) - 1);
+        }
+      }
+      out.recent.push({
+        account, kind: j.kind, status: j.status, createdAt: j.createdAt, startedAt: j.startedAt || null, finishedAt: j.finishedAt || null,
+        durationMs: j.startedAt && j.finishedAt ? Math.max(0, Date.parse(j.finishedAt) - Date.parse(j.startedAt)) : null,
+        recovered: j.recovered || 0, delayed: j.delayed === true, message: clip(j.message, 200),
+        sources: Object.entries(j.sources || {}).map(([id, s]) => ({ id, label: s.label || id, status: s.status, attempts: s.attempts || 0, code: s.code || null }))
+      });
+    }
+    if (durCount) out.last24h.avgDurationMs = Math.round(durTotal / durCount);
+    out.recent.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    out.recent = out.recent.slice(0, Math.max(1, Math.min(200, limit)));
+    return out;
+  }
+
+  return { enqueue, cancel, status, acknowledge, overview, start, shutdown, tick, runDue, recover, idle, lock, _index: index, config: cfg };
 }

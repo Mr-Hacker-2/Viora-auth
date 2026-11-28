@@ -356,3 +356,23 @@ test('publicJob never leaks internals', () => {
   const text = JSON.stringify(view);
   assert.equal(/secret-proc|ada@example|x\.example|"lease"|"findings"|"email"/.test(text), false);
 });
+
+test('admin overview reports queue depth, source health and recent jobs without any personal data', async () => {
+  const h = harness({ sources: [
+    source('github', async () => [finding('https://github.com/secret-person', { confidence: 'strong', snippet: 'private bio' })]),
+    source('gravatar', async () => { throw permanent(); })
+  ] });
+  await h.queue.enqueue(A, { kind: 'signup' }); await h.queue.runDue();
+  await h.queue.enqueue(B);                       // left queued
+  const o = await h.queue.overview();
+  assert.equal(o.accountsScanned, 2);
+  assert.equal(o.active.queued, 1);
+  assert.equal(o.last24h.partial, 1);
+  assert.equal(o.sources.github.ok, 1); assert.equal(o.sources.gravatar.failed, 1);
+  assert.equal(o.recent.length, 2);
+  assert.match(o.recent[0].account, /^[a-f0-9]{8}$/);
+  assert.equal(typeof o.last24h.avgDurationMs === 'number' || o.last24h.avgDurationMs === null, true);
+  const text = JSON.stringify(o);
+  assert.equal(/ada@|grace@|secret-person|private bio|github\.com\//.test(text), false, 'no emails or discovered content');
+  assert.equal((await h.queue.overview({ limit: 1 })).recent.length, 1);
+});
