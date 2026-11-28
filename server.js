@@ -689,8 +689,13 @@ async function handleAdminPasswordLogin(req, res) {
     const recent = values.filter(at => now - at < 15 * 60e3);
     if (recent.length) adminLoginAttempts.set(key, recent); else adminLoginAttempts.delete(key);
   }
-  if (!ADMIN_ACCESS_PASSWORD || !ADMIN_EMAILS.size) {
-    return json(res, 503, { error: 'Admin password sign-in is not configured on the server.' });
+  // Return the missing setting name, never its value, so the owner can fix Render
+  // configuration without exposing any secret to the browser.
+  if (!ADMIN_ACCESS_PASSWORD) {
+    return json(res, 503, { code: 'admin_password_not_configured', error: 'Admin password is not configured. Add ADMIN_ACCESS_PASSWORD to the Viora Auth service environment in Render, then redeploy.' });
+  }
+  if (!ADMIN_EMAILS.size) {
+    return json(res, 503, { code: 'admin_email_not_configured', error: 'No administrator email is configured. Add your Viora account email to ADMIN_EMAILS in the Viora Auth service environment in Render, then redeploy.' });
   }
   let body;
   try { body = await readBody(req, 2048); }
