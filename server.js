@@ -706,7 +706,11 @@ async function handleAdminPasswordLogin(req, res) {
   if (!valid) { await writeAdminAudit('unknown', 'admin_password_login', 'admin', 'denied'); return json(res, 401, { error: 'Incorrect administrator password.' }); }
   const email = [...ADMIN_EMAILS][0];
   const expiresAt = Date.now() + 12 * 60 * 60e3;
-  const token = sign({ email, name: 'Viora Administrator', exp: expiresAt });
+  // If this email also has a normal Viora account, the session must carry that account's id. Every admin request checks it
+  // (accountAllowed), so a token without it is rejected with "Please sign in again" and the password appears not to work.
+  let accountId = null;
+  try { accountId = (await getJson(userKey(email)))?.accountId || null; } catch { /* storage hiccup: fall back to an id-less token */ }
+  const token = sign({ email, name: 'Viora Administrator', ...(accountId ? { accountId } : {}), exp: expiresAt });
   await writeAdminAudit(email, 'admin_password_login', email, 'success');
   return json(res, 200, { ok: true, token, email, expiresAt });
 }
