@@ -1827,7 +1827,9 @@ const intelQueue = createIntelQueue({
     tickMs: envNumber('INTEL_WORKER_TICK_MS', 3000), leaseMs: envNumber('INTEL_LEASE_MS', 90000), maxAttempts: envNumber('INTEL_MAX_ATTEMPTS', 4),
     backoffBaseMs: envNumber('INTEL_BACKOFF_BASE_MS', 5000), maxConcurrent: envNumber('INTEL_MAX_CONCURRENT_JOBS', 2),
     maxStartsPerHour: envNumber('INTEL_MAX_RUNS_PER_HOUR', 10), sourceTimeoutMs: envNumber('INTEL_SOURCE_TIMEOUT_MS', 15000),
-    autoRetryDelayMs: envNumber('INTEL_AUTO_RETRY_DELAY_MS', 30 * 60e3)
+    autoRetryDelayMs: envNumber('INTEL_AUTO_RETRY_DELAY_MS', 30 * 60e3),
+    // How soon a finished, still-consented account is searched again. 0 turns rechecks off; anything else is held to at least one minute.
+    recheckMs: process.env.INTEL_RECHECK_MS === '0' ? 0 : Math.max(60e3, envNumber('INTEL_RECHECK_MS', 5 * 60e3))
   }
 });
 /** Queue the first discovery for an eligible account that has never had a job. Safe to call repeatedly (it never duplicates). */
