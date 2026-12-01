@@ -29,6 +29,8 @@ const CREDITS_ENFORCED = /^(1|true|yes|on)$/i.test(String(process.env.CREDITS_EN
 const premiumActive = rec => rec?.premium?.active === true && (!rec.premium.until || Date.parse(rec.premium.until) > Date.now());
 const planOf = rec => ({ premium: premiumActive(rec), premiumUntil: premiumActive(rec) ? rec.premium.until || null : null, credits: Number.isFinite(rec?.credits) ? rec.credits : null });
 const ADMIN_ACCESS_PASSWORD = process.env.ADMIN_ACCESS_PASSWORD || '';
+/* With only ADMIN_ACCESS_PASSWORD set, a correct password signs in as this identity. Its token carries a signed pwAdmin flag that only /api/admin/login can issue. */
+const PASSWORD_ADMIN_EMAIL = 'administrator@viora.local';
 const adminLoginAttempts = new Map();
 const normEmail = value => String(value || '').trim().toLowerCase();
 const runtimeMetrics = { startedAt: new Date().toISOString(), aiRequests: 0, thinkRequests: 0, byAssistant: Object.create(null) };
@@ -158,6 +160,7 @@ async function adminAuth(req) {
   if (!user || !user.email) return { code: 401, error: 'Please sign in again.' };
   const email = normEmail(user.email);
   if (ADMIN_EMAILS.has(email)) return { user: { ...user, email }, role: 'admin' };
+  if (user.pwAdmin === true && email === PASSWORD_ADMIN_EMAIL && ADMIN_ACCESS_PASSWORD) return { user: { ...user, email }, role: 'admin' };
   if (!b2Ready()) return { code: 403, error: 'Administrator access is required. The owner can add this account to ADMIN_EMAILS in Render.' };
   let record;
   try { record = await getJson(userKey(email)); }
@@ -694,9 +697,6 @@ async function handleAdminPasswordLogin(req, res) {
   if (!ADMIN_ACCESS_PASSWORD) {
     return json(res, 503, { code: 'admin_password_not_configured', error: 'Admin password is not configured. Add ADMIN_ACCESS_PASSWORD to the Viora Auth service environment in Render, then redeploy.' });
   }
-  if (!ADMIN_EMAILS.size) {
-    return json(res, 503, { code: 'admin_email_not_configured', error: 'No administrator email is configured. Add your Viora account email to ADMIN_EMAILS in the Viora Auth service environment in Render, then redeploy.' });
-  }
   let body;
   try { body = await readBody(req, 2048); }
   catch { return json(res, 400, { error: 'Invalid sign-in request.' }); }
@@ -704,13 +704,13 @@ async function handleAdminPasswordLogin(req, res) {
   const expected = Buffer.from(ADMIN_ACCESS_PASSWORD, 'utf8');
   const valid = supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
   if (!valid) { await writeAdminAudit('unknown', 'admin_password_login', 'admin', 'denied'); return json(res, 401, { error: 'Incorrect administrator password.' }); }
-  const email = [...ADMIN_EMAILS][0];
+  const email = [...ADMIN_EMAILS][0] || PASSWORD_ADMIN_EMAIL;
   const expiresAt = Date.now() + 12 * 60 * 60e3;
   // If this email also has a normal Viora account, the session must carry that account's id. Every admin request checks it
   // (accountAllowed), so a token without it is rejected with "Please sign in again" and the password appears not to work.
   let accountId = null;
   try { accountId = (await getJson(userKey(email)))?.accountId || null; } catch { /* storage hiccup: fall back to an id-less token */ }
-  const token = sign({ email, name: 'Viora Administrator', ...(accountId ? { accountId } : {}), exp: expiresAt });
+  const token = sign({ email, name: 'Viora Administrator', pwAdmin: true, ...(accountId ? { accountId } : {}), exp: expiresAt });
   await writeAdminAudit(email, 'admin_password_login', email, 'success');
   return json(res, 200, { ok: true, token, email, expiresAt });
 }

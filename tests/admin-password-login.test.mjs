@@ -36,3 +36,21 @@ test('admin password sign-in works for an owner who also has a normal Viora acco
   assert.equal(pub.articles.length, 1);
   assert.equal(pub.articles[0].id, 'hello-labs');
 });
+
+test('admin password alone is enough: no ADMIN_EMAILS needed, and an ordinary token never gains admin rights', { timeout: 30000 }, async t => {
+  const port = await freePort(), base = `http://127.0.0.1:${port}`, site = 'https://viora-test.example';
+  const child = spawn(process.execPath, ['server.js'], { cwd: root, stdio: 'ignore', env: {
+    ...process.env, PORT: String(port), BASE_URL: base, SITE_URL: site, GOOGLE_CLIENT_ID: 'a', GOOGLE_CLIENT_SECRET: 'b', TOKEN_SECRET: 'secret',
+    ADMIN_EMAILS: '', ADMIN_ACCESS_PASSWORD: 'a-long-admin-password-123', INTEL_WORKER_DISABLED: '1' } });
+  t.after(() => child.kill());
+  for (let i = 0; i < 60; i++) { try { if ((await fetch(base)).ok) break; } catch {} await new Promise(r => setTimeout(r, 100)); }
+  const post = password => fetch(`${base}/api/admin/login`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: site }, body: JSON.stringify({ password }) });
+  assert.equal((await post('nope')).status, 401);
+  const ok = await post('a-long-admin-password-123');
+  assert.equal(ok.status, 200);
+  const { token } = await ok.json();
+  const session = await fetch(`${base}/api/admin/session`, { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(session.status, 200);
+  assert.equal((await session.json()).role, 'admin');
+  assert.equal((await fetch(`${base}/api/admin/session`)).status, 401);
+});
