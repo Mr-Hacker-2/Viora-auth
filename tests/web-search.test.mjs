@@ -192,3 +192,12 @@ test('Brave LLM Context supplies extracted page evidence and source metadata whe
     else process.env.BRAVE_SEARCH_API_KEY = previousKey;
   }
 });
+
+test('research context carries today\'s date and rules for "latest" questions', () => {
+  const status = { providerSucceeded: true, executed: true };
+  const sources = [{ title: 'Example video', url: 'https://example.com/v', snippet: 'A video', relevance: 'high' }];
+  const prompt = buildResearchContext(status, sources, new Date('2026-12-01T12:00:00Z'));
+  assert.match(prompt, /TODAY'S DATE: 2026-12-01/);
+  assert.match(prompt, /"latest", "newest" or "most recent"/);
+  assert.match(prompt, /Never fill that gap/);
+});
