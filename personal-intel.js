@@ -272,13 +272,25 @@ async function githubFailure(r) {
   return httpFailure('GitHub', r, { rateLimitedOn403: /rate limit|abuse|secondary/i.test(text) });
 }
 
+/** Logins of GitHub accounts credited with public commits whose author email is exactly this address. A rate limit is rethrown so the job retries; any other failure just means no extra matches. */
+async function githubLoginsFromCommits(email, { fetchImpl, token, signal }) {
+  const r = await fetchImpl(`https://api.github.com/search/commits?q=${encodeURIComponent('author-email:' + email)}&per_page=10`, { headers: ghHeaders(token), signal });
+  if (!r.ok) { if (r.status === 429 || r.status >= 500 || r.status === 403) throw await githubFailure(r); return []; }
+  const data = await r.json();
+  return [...new Set((data.items || []).map(x => x?.author?.login).filter(Boolean))].slice(0, 3);
+}
+
 export async function searchGitHub(email, { fetchImpl = fetch, token = process.env.GITHUB_TOKEN, signal } = {}) {
   const q = encodeURIComponent(`${email} in:email`);
   const r = await fetchImpl(`https://api.github.com/search/users?q=${q}&per_page=3`, { headers: ghHeaders(token), signal });
   if (!r.ok) throw await githubFailure(r);
   const data = await r.json();
   const findings = [];
-  for (const item of (data.items || []).slice(0, 3)) {
+  // GitHub only matches the profile search above when the account shows its email publicly, which most accounts do not.
+  // Fall back to public commits written with this author email (GitHub links them to the account that owns the address).
+  let logins = (data.items || []).map(x => ({ login: x.login, viaCommits: false })).slice(0, 3);
+  if (!logins.length) logins = (await githubLoginsFromCommits(email, { fetchImpl, token, signal })).map(login => ({ login, viaCommits: true }));
+  for (const item of logins) {
     const ur = await fetchImpl(`https://api.github.com/users/${encodeURIComponent(item.login)}`, { headers: ghHeaders(token), signal });
     if (!ur.ok) { if (ur.status === 429 || ur.status >= 500 || ur.status === 403) throw await githubFailure(ur); continue; }
     const u = await ur.json();
@@ -296,7 +308,7 @@ export async function searchGitHub(email, { fetchImpl = fetch, token = process.e
     findings.push({
       source: 'GitHub', url: u.html_url, title: `${u.name || u.login} (@${u.login}) on GitHub`,
       snippet: [u.bio, u.location, `${u.public_repos} public repositories`].filter(Boolean).join(' · '),
-      matchBasis: publicEmailMatches ? 'The profile publicly lists your exact email address. This is a strong link, not proof of identity; confirm it belongs to you.' : 'GitHub search matched your email, but it is not shown on the profile; this may be someone else.',
+      matchBasis: publicEmailMatches ? 'The profile publicly lists your exact email address. This is a strong link, not proof of identity; confirm it belongs to you.' : item.viaCommits ? 'Public GitHub commits were written with your email as the author address, but the profile does not list it. Check that this is your account before approving.' : 'GitHub search matched your email, but it is not shown on the profile; this may be someone else.',
       confidence: publicEmailMatches ? 'strong' : 'possible', facts
     });
   }
