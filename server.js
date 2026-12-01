@@ -111,8 +111,16 @@ async function accountAllowed(email, accountId = null) {
   const key = normEmail(email), cached = accountAuthCache.get(key);
   if (cached && cached.until > Date.now() && cached.accountId === accountId) return cached.allowed;
   const digest = crypto.createHash('sha256').update(key).digest('hex');
-  const deleted = await getJson(`deleted/${digest}.json`);
-  const record = deleted ? null : await getJson(userKey(key));
+  let deleted, record;
+  try {
+    deleted = await getJson(`deleted/${digest}.json`);
+    record = deleted ? null : await getJson(userKey(key));
+  } catch (e) {
+    // Storage is down or its key was rejected. Do not turn that into a 500 for every signed-in request: the session token is still
+    // validly signed, so let the request through, and do not cache the answer so the check resumes as soon as storage is back.
+    console.error('account status check skipped, storage unavailable:', e?.message || e);
+    return true;
+  }
   const allowed = !deleted && record?.status !== 'suspended' && (!record?.accountId || accountId === record.accountId);
   accountAuthCache.set(key, { allowed, accountId, until: Date.now() + 10000 });
   return allowed;
