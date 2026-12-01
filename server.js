@@ -1369,6 +1369,7 @@ async function chat(req, res, user) {
     }
   }
   let sys = a.sys;
+  if (b.assistant !== 'humanize') sys += '\n\nYou have no tools you can call. Never reply with JSON such as {"tool": "search", ...} or any other tool-call or function-call text. If you could not look something up, say so in plain words and tell the user what you can do instead.';
   if (thinkPlan.applied) sys += '\n\n' + THINK_GUIDE;
   if (visionRequested) {
     sys += '\n\nIMAGE UNDERSTANDING REQUIRED: The latest user message contains one or more attached images. Inspect the actual visual content before answering. For a question like “What is this?”, identify the most likely visible object or scene, describe the visual evidence briefly, and state uncertainty only where the image genuinely does not support a confident identification. Do not ask the user to clarify merely because they wrote “this”; that refers to the attached image. Never claim you cannot see the image when image data is present. If text is visible, read it when relevant. Do not invent brand, model, or details that are not visible.';
@@ -1460,8 +1461,7 @@ async function chat(req, res, user) {
       const { pageLimit: pageFetchLimit, pageChars: pageCharLimit, pageTimeoutMs } = researchLimits(activeResearchMode);
       pagesAttempted = Math.min(pageFetchLimit, sources.length);
       progress('pages', 'Opening up to ' + Math.min(pageFetchLimit, sources.length) + ' relevant pages');
-      sources = await Promise.all(sources.map(async (source, index) => {
-        if (index >= pageFetchLimit) return { ...source, pageFetched: false, pageFetchStatus: 'not attempted because the page-read limit was reached' };
+      const readSource = async source => {
         try {
           const page = textOf(await safeFetch(source.url, 0, pageTimeoutMs, requestCtl.signal));
           const pageText = page.text.slice(0, pageCharLimit);
@@ -1477,7 +1477,18 @@ async function chat(req, res, user) {
           const message = String(e?.message || e || 'Unknown page retrieval error').replace(/https?:\/\/\S+/gi, 'source URL').replace(/[\r\n]+/g, ' ').slice(0, 180);
           return { ...source, pageFetched: false, pageFetchStatus: `page retrieval failed: ${message}` };
         }
-      }));
+      };
+      /* Blocked pages (403, empty) must not use up the read limit: if too few pages could be read, try the sources that were skipped. */
+      const wave = async (list) => Promise.all(list.map(source => readSource(source)));
+      const first = await wave(sources.slice(0, pageFetchLimit));
+      let rest = sources.slice(pageFetchLimit).map(source => ({ ...source, pageFetched: false, pageFetchStatus: 'not attempted because the page-read limit was reached' }));
+      if (fetchedPages < Math.min(2, pageFetchLimit) && rest.length && !requestCtl.signal.aborted) {
+        const extra = rest.slice(0, pageFetchLimit);
+        pagesAttempted += extra.length;
+        const retried = await wave(extra.map(({ pageFetched, pageFetchStatus, ...source }) => source));
+        rest = [...retried, ...rest.slice(extra.length)];
+      }
+      sources = [...first, ...rest];
       sourceFetchMs = Date.now() - fetchStartedAt;
       if (clientGone) return;
     }

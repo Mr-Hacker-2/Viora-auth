@@ -1,8 +1,10 @@
 export const researchMode = value => value === 'deep' ? 'deep' : 'quick';
 
-const explicitResearch = /\b(?:search (?:the )?(?:internet|web)|search for|look up|browse (?:the )?(?:internet|web)|on the (?:internet|web)|find (?:websites|sources|articles|studies|papers)|fact[- ]?check|cross[- ]?check|research (?:this|the|a|an|about)|with citations|cite (?:your )?sources)\b/i;
+const explicitResearch = /\b(?:(?:search|check|browse|scan|google|look on|go on|go to) (?:the )?(?:internet|web|online)|check online|search online|look (?:it|this|that|them) up|google (?:it|this|that)|search for|look up|browse (?:the )?(?:internet|web)|on the (?:internet|web)|find (?:websites|sources|articles|studies|papers)|fact[- ]?check|cross[- ]?check|research (?:this|the|a|an|about)|with citations|cite (?:your )?sources)\b/i;
 const freshInformation = /\b(?:latest|most recent|current(?:ly)?|right now|today|tonight|this week|this month|this year|recent(?:ly)?|news|price|pricing|cost|in stock|availability|weather|forecast|exchange rate|tax rate|release notes|version|schedule|score|standings|election|outage|opening hours|travel restriction|security advisory|202[4-9])\b/i;
 const pageReference = /\b(?:this|that|attached|above|the)\s+(?:report|document|file|page|article|source|website)\b|\b(?:in|from|on)\s+(?:it|this|that)\b/i;
+/* A message that only tells Viora to search ("Check the internet", "search online", "look it up") carries no topic of its own. */
+const bareSearchCommand = /^\s*(?:(?:please|can you|could you|pls|now|ok(?:ay)?,?|then|just)\s+)*(?:(?:search|check|browse|scan|google|look(?: on)?|go (?:on|to)|try)\s+(?:the\s+)?(?:internet|web|online|google)|(?:check|search|look)\s+(?:it|this|that|again)(?:\s+(?:up|online))?|look (?:it|this|that) up|google (?:it|this|that))(?:\s+(?:again|for (?:me|it)|please|pls|now))*\s*[.!?]*\s*$/i;
 const simpleRequest = /^(?:hi|hello|hey|good (?:morning|afternoon|evening)|thanks|thank you|okay|ok|got it|bye)\b/i;
 const knownTask = /^(?:solve|calculate|compute|simplify|factor|differentiate|integrate|debug|fix|rewrite|rephrase|proofread|shorten|summarize this text|draft|write (?:me )?(?:a|an|some)\s+(?:story|poem|email|letter|script|function|program|plan)|brainstorm|make up|imagine|tell me a story|help me code)\b/i;
 const arithmeticQuestion = /^(?:what(?:'s| is)|how much is)\s*[-+]?\d[\d,.]*\s*(?:[+\-*/^×÷]|percent of|% of)\s*[-+]?\d/i;
@@ -76,6 +78,14 @@ export function contextualResearchQuery(messages, summary = '') {
   if (latestIndex < 0) return '';
 
   const query = String(history[latestIndex].content).replace(/\s+/g, ' ').trim().slice(0, 500);
+  if (bareSearchCommand.test(query)) {
+    /* "Check the internet" is about the question asked before it, so search that question instead of the command itself. */
+    const usable = text => text.length >= 8 && !bareSearchCommand.test(text) && !simpleRequest.test(text);
+    const clean = text => String(text || '').replace(/\s+/g, ' ').trim();
+    const earlier = [...history.slice(0, latestIndex)].reverse().filter(message => message?.role === 'user').map(message => clean(message.content)).find(usable)
+      || String(summary || '').split(/\n(?=(?:User|Viora):\s)/).filter(row => /^User:\s/i.test(row)).map(row => clean(row.replace(/^User:\s*/i, ''))).reverse().find(usable);
+    if (earlier) return earlier.slice(0, 500);
+  }
   const priorUserText = [
     ...String(summary || '').split(/\n(?=(?:User|Viora):\s)/).filter(row => /^User:\s/i.test(row)).map(row => row.replace(/^User:\s*/i, '')),
     ...history.slice(0, latestIndex).filter(message => message?.role === 'user').map(message => String(message.content || ''))
@@ -154,8 +164,10 @@ export function rankResearchSources(sources, limit = 6) {
     } catch {}
   }
   const weight = { government: 2, academic: 2, documentation: 1, other: 0 };
-  const sorted = [...unique.values()]
-    .sort((a, b) => ((Number(b.relevanceScore) || 0) + weight[b.sourceType]) - ((Number(a.relevanceScore) || 0) + weight[a.sourceType]));
+  /* A site's front page rarely holds the answer to a specific question; prefer a page deeper in the site when one exists. */
+  const homepage = source => { try { const u = new URL(source.url); return (u.pathname === '/' || u.pathname === '') && !u.search ? 2 : 0; } catch { return 0; } };
+  const rank = source => (Number(source.relevanceScore) || 0) + weight[source.sourceType] - homepage(source);
+  const sorted = [...unique.values()].sort((a, b) => rank(b) - rank(a));
   const max = Math.max(0, Math.floor(Number(limit) || 0)), selected = [], deferred = [], domains = new Map();
   for (const source of sorted) {
     const domain = new URL(source.url).hostname.replace(/^www\./, '').toLowerCase();
