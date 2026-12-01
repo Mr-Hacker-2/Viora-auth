@@ -356,3 +356,89 @@ test('publicJob never leaks internals', () => {
   const text = JSON.stringify(view);
   assert.equal(/secret-proc|ada@example|x\.example|"lease"|"findings"|"email"/.test(text), false);
 });
+
+/* ---------- rechecks: a finished, still-consented account is searched again on its own ---------- */
+const FIVE = 5 * 60e3;
+async function firstRun(h) { await h.queue.enqueue(A, { kind: 'enable' }); await h.queue.runDue(); }
+
+test('a finished account is searched again after the recheck interval, and not before', async () => {
+  let calls = 0;
+  const h = harness({ sources: [source('github', async () => { calls++; return [finding('https://github.com/ada')]; })], config: { recheckMs: FIVE } });
+  await firstRun(h);
+  assert.equal(calls, 1);
+  h.time.t += FIVE - 1000;
+  assert.equal(await h.queue.tick(), 0, 'not due yet');
+  h.time.t += 2000;
+  await h.queue.runDue();
+  assert.equal(calls, 2, 'searched again by itself, with no page open');
+  const latest = (await h.queue.status(A)).latest;
+  assert.equal(latest.kind, 'recheck');
+  assert.equal(latest.status, 'succeeded');
+  assert.equal(h.commits.length, 2, 'each recheck goes through the same single commit that re-checks consent');
+});
+
+test('rechecks keep going run after run', async () => {
+  let calls = 0;
+  const h = harness({ sources: [source('github', async () => { calls++; return []; })], config: { recheckMs: FIVE } });
+  await firstRun(h);
+  for (let i = 0; i < 3; i++) { h.time.t += FIVE + 1000; await h.queue.runDue(); }
+  assert.equal(calls, 4);
+});
+
+test('rechecks never run when they are turned off (recheckMs 0)', async () => {
+  let calls = 0;
+  const h = harness({ sources: [source('github', async () => { calls++; return []; })], config: { recheckMs: 0 } });
+  await firstRun(h);
+  h.time.t += 24 * 3600e3;
+  assert.equal(await h.queue.tick(), 0);
+  await h.queue.runDue();
+  assert.equal(calls, 1);
+});
+
+test('an account that is paused, switched off or unverified is not rechecked, and nothing is queued for it', async () => {
+  for (const reason of ['paused', 'not_enabled', 'email_unverified', 'account_deleted']) {
+    let calls = 0, ok = true;
+    const h = harness({ sources: [source('github', async () => { calls++; return []; })], eligible: () => (ok ? { ok: true } : { ok: false, reason }), config: { recheckMs: FIVE } });
+    await firstRun(h);
+    ok = false;
+    h.time.t += FIVE + 1000;
+    await h.queue.runDue();
+    assert.equal(calls, 1, reason);
+    assert.equal(stored(h).jobs.length, 1, reason + ': no job was created');
+    await h.queue.tick(); await h.queue.idle();      // the periodic rescan looks at it once and drops it again
+    assert.equal(stored(h).jobs.length, 1, reason + ': still no job after a rescan');
+    assert.equal(await h.queue.tick(), 0, reason + ': it left the due-list instead of spinning');
+  }
+});
+
+test('a recheck does not spend the user\'s manual refresh budget', async () => {
+  const h = harness({ sources: [source('github', async () => [])], config: { recheckMs: FIVE, maxStartsPerHour: 2 } });
+  await firstRun(h);
+  for (let i = 0; i < 6; i++) { h.time.t += FIVE + 1000; await h.queue.runDue(); }
+  assert.equal(stored(h).starts.length, 1, 'only the first, user-requested run counts');
+  const manual = await h.queue.enqueue(A);
+  assert.equal(manual.job.delayed, false, 'a manual refresh is not delayed by earlier rechecks');
+});
+
+test('a recheck that fails is tried again at the next interval', async () => {
+  let mode = 'ok', calls = 0;
+  const h = harness({ sources: [source('github', async () => { calls++; if (mode === 'fail') throw permanent(); return []; })], config: { recheckMs: FIVE } });
+  await firstRun(h);
+  mode = 'fail'; h.time.t += FIVE + 1000; await h.queue.runDue();
+  assert.equal((await h.queue.status(A)).latest.status, 'failed');
+  mode = 'ok'; h.time.t += FIVE + 1000; await h.queue.runDue();
+  assert.equal((await h.queue.status(A)).latest.status, 'succeeded');
+  assert.equal(calls, 3);
+});
+
+test('rechecks are found again after a restart', async () => {
+  let calls = 0;
+  const sources = [source('github', async () => { calls++; return []; })];
+  const h = harness({ sources, config: { recheckMs: FIVE } });
+  await firstRun(h);
+  const restarted = harness({ sources, store: h.store, clock: h.time, config: { recheckMs: FIVE } });
+  await restarted.queue.recover();
+  h.time.t += FIVE + 1000;
+  await restarted.queue.runDue();
+  assert.equal(calls, 2);
+});

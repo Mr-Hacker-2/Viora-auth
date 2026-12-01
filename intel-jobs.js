@@ -13,6 +13,9 @@
        errors never retried. One failing source never hides the others and finished results are preserved.
      - Findings are only written to the user's profile document in one final commit that re-checks consent and eligibility, so a
        failed, cancelled or half-finished job can never corrupt existing profile data.
+     - Rechecks: after a run finishes, an eligible account (consented, verified, not paused) is searched again after `recheckMs`
+       (default 5 minutes; 0 turns it off). A recheck is an ordinary job of kind 'recheck', so it has the same consent checks, retries
+       and single atomic commit. Rechecks do not use the user's manual-refresh start budget; the global concurrency cap still applies.
      - Abuse protection is a start budget and a global concurrency cap. Going over the budget delays a job (it still runs
        automatically); it never turns the user away.
 
@@ -42,8 +45,10 @@ class Cancelled extends Error { constructor(reason = 'cancelled') { super(reason
 
 export const DEFAULTS = {
   tickMs: 3000, leaseMs: 90000, maxAttempts: 4, backoffBaseMs: 5000, backoffMaxMs: 300000, maxWaitMs: 900000,
-  maxConcurrent: 2, maxStartsPerHour: 10, sourceTimeoutMs: 15000, autoRetryDelayMs: 30 * 60e3, maxAutoRetries: 3, rescanMs: 5 * 60e3
+  maxConcurrent: 2, maxStartsPerHour: 10, sourceTimeoutMs: 15000, autoRetryDelayMs: 30 * 60e3, maxAutoRetries: 3, rescanMs: 5 * 60e3,
+  recheckMs: 5 * 60e3
 };
+const RECHECK_AFTER = new Set(['succeeded', 'partial', 'failed']);
 
 const clip = (v, n) => String(v ?? '').slice(0, n);
 const iso = ms => new Date(ms).toISOString();
@@ -122,6 +127,7 @@ export function createIntelQueue(opts) {
     const job = doc?.jobs.find(j => ACTIVE.has(j.status));
     if (job) index.set(email, { dueAt: job.status === 'running' ? (job.lease?.until || 0) : (job.notBefore || 0) });
     else if (doc?.autoRetryAt) index.set(email, { dueAt: doc.autoRetryAt });
+    else if (cfg.recheckMs > 0 && RECHECK_AFTER.has(doc?.jobs[0]?.status) && doc.jobs[0].finishedAt) index.set(email, { dueAt: Date.parse(doc.jobs[0].finishedAt) + cfg.recheckMs, recheck: true });
     else index.delete(email);
   };
   const save = async (email, doc) => {
@@ -171,7 +177,7 @@ export function createIntelQueue(opts) {
       if (active) { existing = active; return false; }
       const t = now();
       doc.starts = doc.starts.filter(x => t - x < 3600e3);
-      const over = doc.starts.length >= cfg.maxStartsPerHour;
+      const over = kind !== 'recheck' && doc.starts.length >= cfg.maxStartsPerHour;
       const notBefore = over ? Math.min(...doc.starts) + 3600e3 : t;
       const job = newJob(kind, t, notBefore, over);
       job.message = queuedMessage(job);
@@ -230,7 +236,7 @@ export function createIntelQueue(opts) {
         job.recovered = (job.recovered || 0) + 1;
         for (const s of Object.values(job.sources)) if (s.status === 'running') s.status = 'pending';
       }
-      if (job.status === 'queued') { job.startedAt = iso(t); doc.starts.push(t); }
+      if (job.status === 'queued') { job.startedAt = iso(t); if (job.kind !== 'recheck') doc.starts.push(t); }
       job.status = 'running';
       job.message = 'Discovery is running on the server. You can close this page; it keeps going.';
       job.lease = { owner: instanceId, until: t + cfg.leaseMs };
@@ -354,6 +360,12 @@ export function createIntelQueue(opts) {
           await mutate(email, d => { d.autoRetries = (d.autoRetries || 0) + 1; return d; });
           const r = await enqueue(email, { kind: 'auto-retry' });
           if (!r.ok) { await mutate(email, d => { d.autoRetryAt = null; return d; }); return; }
+        }
+        // A finished account whose recheck is due gets a fresh job. enqueue() re-checks consent, verification and pause;
+        // when the account is no longer eligible nothing is queued and the account leaves the due-list.
+        if (doc && cfg.recheckMs > 0 && index.get(email)?.recheck && !doc.jobs.some(j => ACTIVE.has(j.status))) {
+          const r = await enqueue(email, { kind: 'recheck' });
+          if (!r.ok) { index.delete(email); return; }
         }
         const eligible = await isEligible(email);
         if (!eligible.ok) { await cancel(email, eligible.reason); return; }
