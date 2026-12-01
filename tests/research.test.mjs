@@ -176,3 +176,27 @@ test('ranked results prefer publisher diversity but backfill when sources are li
   assert.ok(Object.values(counts).every(count => count <= 2));
   assert.equal(rankResearchSources(sources.slice(0, 3), 5).length, 3);
 });
+
+test('a bare "check the internet" follow-up searches the earlier question', async () => {
+  const { heuristicResearchDecision, contextualResearchQuery } = await import('../research.js');
+  const messages = [
+    { role: 'user', content: 'When will the Fortnite battle pass end' },
+    { role: 'assistant', content: "I couldn't find it." },
+    { role: 'user', content: 'Check the internet' }
+  ];
+  assert.equal(heuristicResearchDecision(messages).decision, 'search');
+  assert.equal(contextualResearchQuery(messages), 'When will the Fortnite battle pass end');
+  for (const text of ['search online', 'look it up', 'Google it', 'check online']) {
+    assert.equal(heuristicResearchDecision([{ role: 'user', content: text }]).decision, 'search', text);
+  }
+  assert.equal(contextualResearchQuery([{ role: 'user', content: 'Check the internet for Fortnite season end date' }]), 'Check the internet for Fortnite season end date');
+});
+
+test('a site front page ranks below a deeper page with similar relevance', async () => {
+  const { rankResearchSources } = await import('../research.js');
+  const urls = rankResearchSources([
+    { url: 'https://fortnite.com/', relevanceScore: 5 },
+    { url: 'https://example.com/news/season-end', relevanceScore: 4 }
+  ]).map(source => source.url);
+  assert.deepEqual(urls, ['https://example.com/news/season-end', 'https://fortnite.com/']);
+});
