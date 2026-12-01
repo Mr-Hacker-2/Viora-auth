@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyApproval, autoApproveStrong, cleanIntel, discover, emptyIntel, intelKey, mergeFindings, relevantContext, removeFinding, searchBrave, searchGitHub, searchGravatar } from '../personal-intel.js';
+import { applyApproval, autoApproveStrong, cleanIntel, discover, emptyIntel, intelKey, mergeFindings, relevantContext, removeFinding, searchGitHub, searchGravatar, SOURCES } from '../personal-intel.js';
 
 const res = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body });
 
@@ -27,11 +27,15 @@ test('Gravatar 404 means no profile, not an error', async () => {
   assert.deepEqual(await searchGravatar('x@example.com', { fetchImpl: async () => res(404, {}) }), []);
 });
 
-test('Brave without a key reports not_configured instead of fabricating results', async () => {
-  await assert.rejects(searchBrave('x@example.com', { apiKey: '' }), e => e.code === 'not_configured');
-  const { findings, report } = await discover('x@example.com', { sources: [{ label: 'Brave', configured: () => false, note: () => 'Requires key', run: async () => { throw new Error('should not run'); } }] });
+test('an unconfigured source reports not_configured instead of fabricating results', async () => {
+  const { findings, report } = await discover('x@example.com', { sources: [{ label: 'Example', configured: () => false, note: () => 'Requires key', run: async () => { throw new Error('should not run'); } }] });
   assert.equal(findings.length, 0);
   assert.equal(report[0].status, 'not_configured');
+});
+
+test('discovery searches only GitHub and Gravatar; Brave is not a discovery source', () => {
+  assert.deepEqual(SOURCES.map(x => x.id), ['github', 'gravatar']);
+  assert.doesNotMatch(JSON.stringify(SOURCES.map(x => [x.id, x.label])), /brave/i);
 });
 
 test('one failing source does not hide the others', async () => {

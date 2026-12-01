@@ -6,8 +6,6 @@
          Optional GITHUB_TOKEN raises the rate limit (unauthenticated search allows ~10 requests/minute per server IP).
      - Gravatar REST API v3  /profiles/<sha256(email)>   — a public profile the email's owner created themselves.
          Optional GRAVATAR_API_KEY raises the rate limit.
-     - Brave Search API  exact-phrase search for the email — pages that publicly mention it.
-         Requires BRAVE_SEARCH_API_KEY. Without it this source is reported as "not configured" and returns nothing.
 
    Every finding records its source, URL, why it was matched, and a confidence label. Nothing reaches the user's
    profile or the AI until the user approves it (or, if the user separately opted in, a STRONG finding is auto-approved;
@@ -328,22 +326,9 @@ export async function searchGravatar(email, { fetchImpl = fetch, apiKey = proces
   return findings;
 }
 
-export async function searchBrave(email, { fetchImpl = fetch, apiKey = process.env.BRAVE_SEARCH_API_KEY, signal } = {}) {
-  if (!apiKey) throw Object.assign(new Error('BRAVE_SEARCH_API_KEY is not set'), { code: 'not_configured' });
-  const r = await fetchImpl(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent('"' + email + '"')}&count=10&safesearch=strict`, { headers: { Accept: 'application/json', 'X-Subscription-Token': apiKey }, signal });
-  if (!r.ok) throw httpFailure('Brave Search', r);
-  const data = await r.json();
-  return (data.web?.results || []).slice(0, 10).map(x => {
-    const text = (String(x.title || '') + ' ' + String(x.description || '')).toLowerCase();
-    const mentions = text.includes(email);
-    return { source: 'Web (Brave Search)', url: x.url, title: clip(x.title, 160), snippet: clip(String(x.description || '').replace(/<[^>]+>/g, ''), 400), matchBasis: mentions ? 'The page text shown by the search engine contains your email address.' : 'Returned for an exact search of your email; the address was not visible in the result text.', confidence: mentions ? 'possible' : 'uncertain', facts: [] };
-  });
-}
-
 export const SOURCES = [
   { id: 'github', stage: 'github', label: 'GitHub public profiles', run: searchGitHub, configured: () => true, note: () => process.env.GITHUB_TOKEN ? '' : 'Works without a key; set GITHUB_TOKEN for higher rate limits.' },
   { id: 'gravatar', stage: 'gravatar', label: 'Gravatar public profile', run: searchGravatar, configured: () => true, note: () => process.env.GRAVATAR_API_KEY ? '' : 'Works without a key; set GRAVATAR_API_KEY for higher rate limits.' },
-  { id: 'brave', stage: 'web', label: 'Public web pages (Brave Search API)', run: searchBrave, configured: () => !!process.env.BRAVE_SEARCH_API_KEY, note: () => process.env.BRAVE_SEARCH_API_KEY ? '' : 'Requires BRAVE_SEARCH_API_KEY on the server.' }
 ];
 
 /** Run every source independently; one failure never hides the others, and every outcome is reported honestly. */
