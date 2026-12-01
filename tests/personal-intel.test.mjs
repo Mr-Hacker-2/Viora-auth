@@ -23,6 +23,34 @@ test('GitHub: public email match is strong, extracts skills and projects', async
   assert.ok(g.facts.some(x => x.category === 'projects' && x.text.startsWith('engine')));
 });
 
+test('GitHub: falls back to public commit author emails when no profile shows the email, as a possible match', async () => {
+  const urls = [];
+  const f = async url => {
+    urls.push(url);
+    if (url.includes('/search/users')) return res(200, { items: [] });
+    if (url.includes('/search/commits')) return res(200, { items: [{ author: { login: 'ada' } }, { author: null }, { author: { login: 'ada' } }] });
+    if (url.endsWith('/users/ada')) return res(200, { login: 'ada', name: 'Ada', email: null, html_url: 'https://github.com/ada', public_repos: 1 });
+    if (url.includes('/repos')) return res(200, [{ name: 'engine', language: 'Rust', topics: [] }]);
+    return res(404, {});
+  };
+  const out = await searchGitHub('ada@example.com', { fetchImpl: f, token: '' });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].confidence, 'possible');
+  assert.match(out[0].matchBasis, /commits/);
+  assert.ok(urls.some(u => u.includes('author-email%3Aada%40example.com')));
+});
+
+test('GitHub: commit fallback is skipped when the profile search already found someone, and a rate limit still surfaces', async () => {
+  const seen = [];
+  const hit = async url => { seen.push(url); if (url.includes('/search/users')) return res(200, { items: [{ login: 'ada' }] }); if (url.endsWith('/users/ada')) return res(200, { login: 'ada', email: 'ada@example.com', html_url: 'https://github.com/ada', public_repos: 0 }); return res(200, []); };
+  await searchGitHub('ada@example.com', { fetchImpl: hit, token: '' });
+  assert.ok(!seen.some(u => u.includes('/search/commits')));
+  const limited = async url => url.includes('/search/users') ? res(200, { items: [] }) : { status: 429, ok: false, headers: { get: () => null }, json: async () => ({}), text: async () => '' };
+  await assert.rejects(() => searchGitHub('ada@example.com', { fetchImpl: limited, token: '' }), e => e.code === 'rate_limited');
+  const refused = async url => url.includes('/search/users') ? res(200, { items: [] }) : res(422, {});
+  assert.deepEqual(await searchGitHub('ada@example.com', { fetchImpl: refused, token: '' }), []);
+});
+
 test('Gravatar 404 means no profile, not an error', async () => {
   assert.deepEqual(await searchGravatar('x@example.com', { fetchImpl: async () => res(404, {}) }), []);
 });
