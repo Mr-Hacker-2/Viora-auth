@@ -8,7 +8,8 @@
 //   B2_REGION    optional; read from B2_ENDPOINT when omitted (the "us-west-004" part)
 import crypto from 'node:crypto';
 
-const { B2_KEY_ID, B2_APP_KEY, B2_BUCKET } = process.env;
+// Trim: a space or newline pasted along with a value breaks the signature or the request.
+const [B2_KEY_ID, B2_APP_KEY, B2_BUCKET] = ['B2_KEY_ID', 'B2_APP_KEY', 'B2_BUCKET'].map(name => (process.env[name] || '').trim());
 const ENDPOINT = (process.env.B2_ENDPOINT || '').trim().replace(/\/+$/, '');
 const REGION = (process.env.B2_REGION || '').trim() ||
   (ENDPOINT.match(/(?:s3\.|s3-)([^.]+)\.backblazeb2\.com/) || [])[1] || '';
@@ -38,8 +39,8 @@ const decodeXml = value => String(value).replace(/&(?:#(\d+)|#x([\da-f]+)|(amp|l
 });
 
 const awsEncode = value => encodeURIComponent(String(value)).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-async function request(method, key, body, queryParams = null, contentType = 'application/json') {
-  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+/** One signed request, no retry. */
+async function sendOnce(method, key, body, queryParams, contentType) {
   const host = new URL(ENDPOINT).host;
   const objectParts = key ? key.split('/') : [];
   const path = '/' + [B2_BUCKET, ...objectParts].map(awsEncode).join('/');
@@ -69,6 +70,95 @@ async function request(method, key, body, queryParams = null, contentType = 'app
   if (method === 'PUT' && contentType) headers['Content-Type'] = contentType;
   const url = ENDPOINT + path + (query ? '?' + query : '');
   return fetch(url, { method, headers, body: method === 'PUT' ? payload : undefined, signal: AbortSignal.timeout(10000) });
+}
+
+const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Plain-language cause for the Render log. */
+function explainStatus(status, code) {
+  if (status === 401 || status === 403) {
+    const regionHint = /SignatureDoesNotMatch|AuthorizationHeaderMalformed/i.test(code)
+      ? ' Also verify B2_ENDPOINT and B2_REGION.'
+      : '';
+    return 'Backblaze rejected the request. Check B2_KEY_ID and B2_APP_KEY, bucket permissions, and Backblaze Caps & Alerts for a reached transaction cap.' + regionHint;
+  }
+  if (status === 404 && /NoSuchBucket/i.test(code)) {
+    return 'The bucket was not found. Check B2_BUCKET and that B2_ENDPOINT matches the bucket endpoint.';
+  }
+  if (status === 400 || status === 301 || status === 307 || /AuthorizationHeaderMalformed|IncorrectEndpoint|PermanentRedirect/i.test(code)) {
+    return 'The endpoint or region may not match the bucket. Check B2_ENDPOINT and B2_REGION.';
+  }
+  if (status >= 500 || status === 408 || status === 429) return 'Backblaze answered with a temporary error.';
+  return 'Unexpected answer from Backblaze.';
+}
+
+function explainNetwork(error) {
+  const code = error?.cause?.code || error?.code || '';
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT') {
+    return 'The request to Backblaze timed out.';
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return 'The host in B2_ENDPOINT could not be found. Check that it is spelled exactly as shown on the bucket page.';
+  }
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET') return 'The connection to Backblaze was refused or dropped.';
+  return 'Could not connect to Backblaze.';
+}
+
+const folderOf = key => {
+  if (!key) return '(bucket)';
+  const parts = String(key).split('/');
+  return parts.length > 1 ? parts[0] + '/…' : '(root object)';
+};
+
+const singleLine = value => value.replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ');
+
+function redactKey(text, key) {
+  if (!key) return text;
+  const encoded = String(key).split('/').map(awsEncode).join('/');
+  return text.replaceAll(String(key), folderOf(key)).replaceAll(encoded, folderOf(key));
+}
+
+async function logHttpFailure(method, key, response) {
+  if (response.status === 404 && key) return;
+  let code = '', message = '';
+  try {
+    const xml = (await response.clone().text()).slice(0, 2000);
+    code = (xml.match(/<Code>([\s\S]*?)<\/Code>/) || [])[1] || '';
+    message = (xml.match(/<Message>([\s\S]*?)<\/Message>/) || [])[1] || '';
+    code = singleLine(redactKey(decodeXml(code), key)).slice(0, 100);
+    message = singleLine(redactKey(decodeXml(message), key)).slice(0, 160);
+  } catch {
+    // Keep the status and hint useful when the response body is unreadable.
+  }
+  console.error(
+    '[b2] ' + method + ' ' + folderOf(key) + ' failed: HTTP ' + response.status +
+    ' Code=' + (code || '(none)') + ' Message=' + (message || '(none)') +
+    '. ' + explainStatus(response.status, code)
+  );
+}
+
+async function request(method, key, body, queryParams = null, contentType = 'application/json') {
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let response;
+    try {
+      response = await sendOnce(method, key, body, queryParams, contentType);
+    } catch (error) {
+      console.error('[b2] ' + method + ' ' + folderOf(key) + ' attempt ' + attempt + ' failed: ' + explainNetwork(error));
+      if (attempt === 2) throw error;
+      await pause(600);
+      continue;
+    }
+
+    if (!response.ok) await logHttpFailure(method, key, response);
+    if (attempt === 1 && RETRY_STATUS.has(response.status)) {
+      await response.arrayBuffer().catch(() => {});
+      await pause(600);
+      continue;
+    }
+    return response;
+  }
 }
 
 /** Read a JSON object. Returns null when it does not exist yet. */
