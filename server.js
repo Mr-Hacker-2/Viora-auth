@@ -15,6 +15,7 @@ import { accountFlowDecision } from './auth-flow.js';
 import { clientIp, seenUpdate, cleanLocation, locationPrompt, adminLocation, NO_LOCATION_PROMPT } from './visitor.js';
 import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH } from './password.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
+import { createSiteControl } from './site-control.js';
 import { createStorageAdmin } from './admin-storage.js';
 import { CATEGORIES, CATEGORY_LABELS, SOURCES as INTEL_SOURCES, applyApproval, autoApproveStrong, cleanIntel, cleanProfile, editFindingFacts, emptyIntel, intelKey, mergeFindings, relevantContext, removeFinding } from './personal-intel.js';
 import { createIntelQueue, jobsKey } from './intel-jobs.js';
@@ -782,6 +783,10 @@ async function handlePasswordAuth(req, res, mode) {
   }
 }
 
+const siteControl = createSiteControl({ b2Ready, getJson, putJson, listKeys, deleteObject, readBody, audit: writeAdminAudit, cors, json });
+/** Behind Render's proxy the last X-Forwarded-For entry is the address the proxy saw; used only to rate-limit anonymous feedback. */
+const proxiedIp = req => String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket?.remoteAddress || 'unknown';
+
 async function handleAdmin(req, res, u) {
   const auth = await adminAuth(req);
   if (auth.code) return json(res, auth.code, { error: auth.error });
@@ -790,6 +795,7 @@ async function handleAdmin(req, res, u) {
   const path = u.pathname;
   const labsHandled = await handleLabsAdmin(req, res, u, actor, { b2Ready, getJson, putJson, getObject, putObject, readBody, audit: writeAdminAudit, cors, json: (response, code, data) => { json(response, code, data); return true; } });
   if (labsHandled) return;
+  if (await siteControl.handleAdmin(req, res, u, actor)) return;
   if (path === '/api/admin/storage/summary' && req.method === 'GET') {
     try { return json(res, 200, await storageAdmin.summary()); }
     catch (error) { return json(res, 503, { error: error.message || 'Backblaze storage summary is unavailable.' }); }
@@ -2067,6 +2073,7 @@ http.createServer(async (req, res) => {
   const u = new URL(req.url, BASE);
   try {
     if (req.method === 'OPTIONS') { res.writeHead(204, cors()); return res.end(); }
+    if (await siteControl.handlePublic(req, res, u, { ip: proxiedIp(req) })) return;
     if (u.pathname.startsWith('/api/labs/')) return await handleLabsPublic(req, res, u, { b2Ready, getJson, getObject, cors, json });
     if (u.pathname.startsWith('/api/planner/')) return await handlePlanner(req, res, u);
     if (u.pathname === '/api/intel' || u.pathname.startsWith('/api/intel/')) return await handleIntel(req, res, u);

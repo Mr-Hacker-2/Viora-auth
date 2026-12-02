@@ -141,3 +141,8 @@ Routes (all Bearer-authenticated, always scoped to the caller's own account):
 Optional environment variables (defaults in brackets): `GITHUB_TOKEN`, `GRAVATAR_API_KEY` (provider keys, backend only), `INTEL_WORKER_DISABLED=1` (turn the worker off), `INTEL_WORKER_TICK_MS` [3000], `INTEL_LEASE_MS` [90000], `INTEL_MAX_ATTEMPTS` [4], `INTEL_BACKOFF_BASE_MS` [5000], `INTEL_MAX_CONCURRENT_JOBS` [2], `INTEL_MAX_RUNS_PER_HOUR` [10], `INTEL_SOURCE_TIMEOUT_MS` [15000], `INTEL_AUTO_RETRY_DELAY_MS` [1800000].
 
 Limitations: the job lease is read-modify-write on object storage (no compare-and-swap), so it is designed for one server process (the current Render deployment); a second process could duplicate provider calls but cannot duplicate findings. The service must stay running for the worker to run; on hosts that sleep idle instances, jobs resume on the next wake-up.
+
+
+## Announcements, maintenance notice and feedback
+
+Stored in the private bucket (`site/config.json`, `feedback/<id>.json`). Public: `GET /api/site/notices` (live banners only) and `POST /api/feedback` (anonymous; no email, account or IP address is stored; 6 messages per hour per address; hidden `website` field is a honeypot). Admin: `GET/POST /api/admin/site`, `GET /api/admin/feedback`, `POST /api/admin/feedback/update`, `POST /api/admin/feedback/delete`. Every admin change is written to the audit log.
