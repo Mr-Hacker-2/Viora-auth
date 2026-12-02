@@ -82,6 +82,17 @@ test('website OAuth requires explicit sign-up and verifies account state after G
   assert.equal(response.status, 200, 'the website verifies with the Authorization header');
   assert.equal((await response.json()).email, newEmail);
 
+  response = await fetch(`${base}/api/verify`, { headers: { Authorization: 'Bearer not-a-signed-token' } });
+  assert.equal(response.status, 401, 'malformed bearer tokens fail closed');
+  response = await fetch(`${base}/api/profile`, { method: 'DELETE', headers: { Authorization: 'Bearer ' + createdToken } });
+  assert.equal(response.status, 405, 'profile route rejects unsupported methods');
+  response = await fetch(`${base}/api/profile`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + createdToken, 'Content-Type': 'application/json' },
+    body: '{'
+  });
+  assert.equal(response.status, 400, 'malformed profile JSON is reported as a bad request');
+
   const intelHeaders = { Authorization: 'Bearer ' + createdToken, 'Content-Type': 'application/json' };
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const discoveryOf = async headers => (await (await fetch(`${base}/api/intel/discovery`, { headers })).json()).discovery;

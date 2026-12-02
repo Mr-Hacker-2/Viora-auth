@@ -49,10 +49,14 @@ const sign = (obj) => {
 const unsign = (t) => {
   const [p, s] = String(t || '').split('.');
   if (!p || !s) return null;
-  const good = crypto.createHmac('sha256', TOKEN_SECRET).update(p).digest('base64url');
-  if (s.length !== good.length || !crypto.timingSafeEqual(Buffer.from(s), Buffer.from(good))) return null;
-  const o = JSON.parse(Buffer.from(p, 'base64url').toString());
-  return o.exp > Date.now() ? o : null;
+  try {
+    const good = crypto.createHmac('sha256', TOKEN_SECRET).update(p).digest('base64url');
+    if (s.length !== good.length || !crypto.timingSafeEqual(Buffer.from(s), Buffer.from(good))) return null;
+    const o = JSON.parse(Buffer.from(p, 'base64url').toString());
+    return o?.exp > Date.now() ? o : null;
+  } catch {
+    return null;
+  }
 };
 // Send the result back to the extension (ext) or to the website (site mode).
 const back = (res, st, params) => {
@@ -2280,10 +2284,16 @@ http.createServer(async (req, res) => {
       if (!user) return json(res, 401, { error: 'Please sign in again.' });
       if (limited(user.email)) return json(res, 429, { error: 'Slow down a little, then try again.' });
       if (!b2Ready()) return json(res, 503, { error: 'storage_off' });
+      if (req.method !== 'GET' && req.method !== 'POST') return json(res, 405, { error: 'Use GET or POST.' });
+      let body;
+      if (req.method === 'POST') {
+        try { body = await readBody(req, 5000); }
+        catch { return json(res, 400, { error: 'Invalid profile request.' }); }
+      }
       try {
         const key = userKey(user.email);
         if (req.method === 'POST') {
-          const { answers, error } = cleanAnswers((await readBody(req, 5000)).answers);
+          const { answers, error } = cleanAnswers(body?.answers);
           if (error) return json(res, 400, { error });
           const now = new Date().toISOString();
           const old = (await getJson(key)) || { createdAt: now, email: user.email, name: user.name, picture: user.picture, provider: 'google' };
