@@ -11,13 +11,13 @@ const calls = [];
 const previousFetch = globalThis.fetch;
 globalThis.fetch = async (url, options) => {
   calls.push({ url: String(url), options });
-  return new Response('<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>users/a.json</Key></Contents><NextContinuationToken>cursor&amp;next</NextContinuationToken></ListBucketResult>', { status: 200 });
+  return new Response('<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>users/a&amp;b.json</Key></Contents><Contents><Key>users/literal&amp;amp;.json</Key></Contents><Contents><Key>users/space&#x20;name.json</Key></Contents><NextContinuationToken>cursor&amp;next</NextContinuationToken></ListBucketResult>', { status: 200 });
 };
 const { listKeys } = await import('../b2.js?b2-list-test');
 
 test('listKeys signs and parses a paginated private bucket listing', async () => {
   const result = await listKeys('users/', 'cursor + /', 2);
-  assert.deepEqual(result, { keys: ['users/a.json'], truncated: true, nextToken: 'cursor&next' });
+  assert.deepEqual(result, { keys: ['users/a&b.json', 'users/literal&amp;.json', 'users/space name.json'], truncated: true, nextToken: 'cursor&next' });
   assert.equal(calls.length, 1);
   const requestUrl = new URL(calls[0].url);
   assert.equal(requestUrl.pathname, '/viora-private');

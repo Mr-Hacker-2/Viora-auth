@@ -9,13 +9,33 @@
 import crypto from 'node:crypto';
 
 const { B2_KEY_ID, B2_APP_KEY, B2_BUCKET } = process.env;
-const ENDPOINT = (process.env.B2_ENDPOINT || '').replace(/\/+$/, '');
-const REGION = process.env.B2_REGION || (ENDPOINT.match(/s3\.([^.]+)\.backblazeb2\.com/) || [])[1] || '';
+const ENDPOINT = (process.env.B2_ENDPOINT || '').trim().replace(/\/+$/, '');
+const REGION = (process.env.B2_REGION || '').trim() ||
+  (ENDPOINT.match(/(?:s3\.|s3-)([^.]+)\.backblazeb2\.com/) || [])[1] || '';
 
-export const b2Ready = () => Boolean(B2_KEY_ID && B2_APP_KEY && B2_BUCKET && ENDPOINT && REGION);
+export const b2Ready = () => {
+  if (!B2_KEY_ID || !B2_APP_KEY || !B2_BUCKET || !ENDPOINT || !REGION) return false;
+  try {
+    const url = new URL(ENDPOINT);
+    return (url.protocol === 'https:' || url.protocol === 'http:') && Boolean(url.host);
+  } catch {
+    return false;
+  }
+};
 
 const sha256 = (d) => crypto.createHash('sha256').update(d).digest('hex');
 const hmac = (k, d) => crypto.createHmac('sha256', k).update(d).digest();
+const decodeXml = value => String(value).replace(/&(?:#(\d+)|#x([\da-f]+)|(amp|lt|gt|quot|apos));/gi, (entity, decimal, hexadecimal, named) => {
+  if (decimal) {
+    const codePoint = Number(decimal);
+    return codePoint >= 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
+  }
+  if (hexadecimal) {
+    const codePoint = parseInt(hexadecimal, 16);
+    return codePoint >= 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
+  }
+  return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[named.toLowerCase()] ?? entity;
+});
 
 const awsEncode = value => encodeURIComponent(String(value)).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 async function request(method, key, body, queryParams = null, contentType = 'application/json') {
@@ -97,7 +117,7 @@ export async function listKeys(prefix = '', continuationToken = '', maxKeys = 10
   const r = await request('GET', '', null, params);
   if (!r.ok) throw new Error('B2 LIST ' + r.status);
   const xml = await r.text();
-  const unxml = value => value.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+  const unxml = decodeXml;
   const keys = [...xml.matchAll(/<Key>([\s\S]*?)<\/Key>/g)].map(match => unxml(match[1]));
   const next = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
   return { keys, truncated: /<IsTruncated>true<\/IsTruncated>/i.test(xml), nextToken: next ? unxml(next[1]) : '' };
@@ -114,7 +134,7 @@ export async function listObjects(prefix = '', continuationToken = '', maxKeys =
   const response = await request('GET', '', null, params);
   if (!response.ok) throw new Error('B2 LIST OBJECTS ' + response.status);
   const xml = await response.text();
-  const decode = value => value.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
+  const decode = decodeXml;
   const objects = [];
   for (const match of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
     const block = match[1];
@@ -147,7 +167,7 @@ export async function listObjectVersions(prefix = '', keyMarker = '', versionIdM
   const response = await request('GET', '', null, params);
   if (!response.ok) throw new Error('B2 LIST VERSIONS ' + response.status);
   const xml = await response.text();
-  const decode = value => value.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
+  const decode = decodeXml;
   const versions = [];
   for (const match of xml.matchAll(/<(Version|DeleteMarker)>([\s\S]*?)<\/\1>/g)) {
     const block = match[2];
