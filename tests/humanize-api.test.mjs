@@ -4,6 +4,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { humanizeWordCount } from '../humanize-control.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const secret = 'humanizer-api-test-secret';
@@ -14,14 +15,19 @@ const token = email => {
 const freePort = () => new Promise(resolve => { const server = http.createServer(); server.listen(0, '127.0.0.1', () => { const port = server.address().port; server.close(() => resolve(port)); }); });
 const frame = value => 'data: ' + JSON.stringify(value) + '\n\n';
 
-async function setup({ alwaysShort = false } = {}) {
+async function setup({ alwaysShort = false, correctMissingFacts = false } = {}) {
   const calls = [];
+  const requests = [];
   const provider = http.createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
-    const body = JSON.parse(raw || '{}'); calls.push(body.model);
+    const body = JSON.parse(raw || '{}'); calls.push(body.model); requests.push(body);
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const prompt = String(body.messages?.at(-1)?.content || '');
-    const text = alwaysShort || body.model === 'moonshotai/kimi-k3'
+    const retryPrompt = body.messages?.some(message => message.role === 'system' && String(message.content).includes('omitted protected details'));
+    const sourceFacts = 'Acme Corp reported 42.5% growth in 2023 (Smith et al., 2024). Contact NASA at https://acme.example/report or help@acme.example.';
+    const text = correctMissingFacts
+      ? `${retryPrompt ? sourceFacts + ' ' : ''}${Array.from({ length: 700 }, (_, i) => (retryPrompt ? 'word' : 'rejected') + i).join(' ')}`
+      : alwaysShort || body.model === 'moonshotai/kimi-k3'
       ? 'This answer is only twelve words, but it lost the complete draft.'
       : Array.from({ length: 700 }, (_, i) => 'word' + i).join(' ');
     if (body.model === 'moonshotai/kimi-k3' && prompt.includes('simulate interrupted')) {
@@ -41,7 +47,7 @@ async function setup({ alwaysShort = false } = {}) {
   });
   const base = 'http://127.0.0.1:' + serverPort;
   for (let i = 0; i < 100; i++) { try { if ((await fetch(base)).ok) break; } catch {} await new Promise(resolve => setTimeout(resolve, 100)); }
-  return { base, child, provider, calls };
+  return { base, child, provider, calls, requests };
 }
 async function humanize(base, draft) {
   const prompt = 'Rewrite only JSON data: ' + JSON.stringify({ draft, voice_sample: '' });
@@ -62,6 +68,29 @@ test('a complete 12-word stream is discarded and the next model supplies the ful
   assert.equal(output.split(/\s+/).filter(Boolean).length, 700);
   assert.doesNotMatch(result.text, /This answer is only twelve words/);
   assert.match(result.text, /data: \[DONE\]/);
+});
+
+test('a facts-missing rewrite gets specific fallback guidance while retaining the original draft', { timeout: 60000 }, async t => {
+  const ctx = await setup({ correctMissingFacts: true }); t.after(() => { ctx.child.kill(); ctx.provider.close(); });
+  const sourceFacts = 'Acme Corp reported 42.5% growth in 2023 (Smith et al., 2024). Contact NASA at https://acme.example/report or help@acme.example.';
+  const draft = sourceFacts + ' ' + Array.from({ length: 688 - humanizeWordCount(sourceFacts) }, () => 'context').join(' ');
+  const result = await humanize(ctx.base, draft);
+  const events = [...result.text.matchAll(/^data: (\{.*\})$/gm)].map(match => JSON.parse(match[1]));
+  const output = events.map(event => event.choices?.[0]?.delta?.content || '').join('');
+  const retryMessages = ctx.requests[1].messages;
+  const guidance = retryMessages.find(message => message.role === 'system' && message.content.includes('omitted protected details'))?.content || '';
+
+  assert.equal(result.status, 200);
+  assert.equal(humanizeWordCount(draft), 688);
+  assert.equal(ctx.calls.length, 2);
+  assert.match(guidance, /42\.5/);
+  assert.match(guidance, /acme corp/i);
+  assert.match(guidance, /https:\/\/acme\.example\/report/);
+  assert.ok(retryMessages.at(-1).content.includes(draft), 'the original draft remains in the retry context');
+  assert.match(output, /42\.5%/);
+  assert.match(output, /help@acme\.example/);
+  assert.doesNotMatch(output, /rejected0/, 'the rejected first rewrite is not passed through');
+  assert.doesNotMatch(result.text, /viora_incomplete/);
 });
 
 test('an interrupted first model is discarded and the next model is tried', { timeout: 60000 }, async t => {
