@@ -27,10 +27,10 @@ async function setup({ alwaysShort = false, correctMissingFacts = false } = {}) 
     const sourceFacts = 'Acme Corp reported 42.5% growth in 2023 (Smith et al., 2024). Contact NASA at https://acme.example/report or help@acme.example.';
     const text = correctMissingFacts
       ? `${retryPrompt ? sourceFacts + ' ' : ''}${Array.from({ length: 700 }, (_, i) => (retryPrompt ? 'word' : 'rejected') + i).join(' ')}`
-      : alwaysShort || body.model === 'moonshotai/kimi-k3'
+      : alwaysShort || body.model === 'moonshotai/kimi-k3.1-pro'
       ? 'This answer is only twelve words, but it lost the complete draft.'
       : Array.from({ length: 700 }, (_, i) => 'word' + i).join(' ');
-    if (body.model === 'moonshotai/kimi-k3' && prompt.includes('simulate interrupted')) {
+    if (body.model === 'moonshotai/kimi-k3.1-pro' && prompt.includes('simulate interrupted')) {
       res.write(frame({ choices: [{ delta: { content: 'partial response' } }] }));
       return res.end();
     }
@@ -64,7 +64,7 @@ test('a complete 12-word stream is discarded and the next model supplies the ful
   const output = events.map(event => event.choices?.[0]?.delta?.content || '').join('');
   assert.equal(result.status, 200);
   assert.ok(events.some(event => event.viora_retry), 'fallback is reported');
-  assert.deepEqual(ctx.calls, ['moonshotai/kimi-k3', 'deepseek-ai/deepseek-v4.1-flash']);
+  assert.deepEqual(ctx.calls, ['moonshotai/kimi-k3.1-pro', 'nvidia/nemotron-3-ultra-550b-a55b']);
   assert.equal(output.split(/\s+/).filter(Boolean).length, 700);
   assert.doesNotMatch(result.text, /This answer is only twelve words/);
   assert.match(result.text, /data: \[DONE\]/);
@@ -107,7 +107,7 @@ test('if every model returns a short answer, no rewrite text is exposed as compl
   const draft = Array.from({ length: 1119 }, (_, i) => 'draft' + i).join(' ');
   const result = await humanize(ctx.base, draft);
   const events = [...result.text.matchAll(/^data: (\{.*\})$/gm)].map(match => JSON.parse(match[1]));
-  assert.deepEqual(ctx.calls, ['moonshotai/kimi-k3', 'deepseek-ai/deepseek-v4.1-flash', 'z-ai/glm-5.3']);
+  assert.deepEqual(ctx.calls, ['moonshotai/kimi-k3.1-pro', 'nvidia/nemotron-3-ultra-550b-a55b', 'z-ai/glm-5.3-flash']);
   assert.ok(events.some(event => event.viora_incomplete));
   assert.equal(events.flatMap(event => event.choices?.[0]?.delta?.content || '').join(''), '');
   assert.match(result.text, /data: \[DONE\]/);
