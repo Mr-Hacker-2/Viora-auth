@@ -18,6 +18,7 @@ import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createSiteControl } from './site-control.js';
 import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
+import { createStorageTester } from './storage-test.js';
 
 const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_SECRET } = process.env;
 const BASE = process.env.BASE_URL || 'https://viora-auth.onrender.com';
@@ -168,6 +169,7 @@ const storageAdmin = createStorageAdmin({
   audit: writeAdminAudit
 });
 const backups = createBackupService();
+const storageTester = createStorageTester();
 async function adminAuth(req) {
   const user = await userOf(req);
   if (!user || !user.email) return { code: 401, error: 'Please sign in again.' };
@@ -798,6 +800,18 @@ async function handleAdmin(req, res, u) {
   const labsHandled = await handleLabsAdmin(req, res, u, actor, { b2Ready, getJson, putJson, getObject, putObject, readBody, audit: writeAdminAudit, cors, json: (response, code, data) => { json(response, code, data); return true; } });
   if (labsHandled) return;
   if (await siteControl.handleAdmin(req, res, u, actor)) return;
+  if (path === '/api/admin/storage/accounts' && req.method === 'GET') {
+    return json(res, 200, { accounts: storageTester.overview() });
+  }
+  if (path === '/api/admin/storage/test' && req.method === 'POST') {
+    let body;
+    try { body = await readBody(req, 1e4); } catch { return json(res, 400, { error: 'Invalid JSON' }); }
+    try {
+      const result = await storageTester.test(String(body.account || ''), String(body.test || ''));
+      await writeAdminAudit(actor, 'storage_test', body.account + ':' + body.test, result.ok ? 'success' : 'failed');
+      return json(res, 200, result);
+    } catch (error) { return json(res, error.status || 500, { error: error.message }); }
+  }
   if (path === '/api/admin/backup/status' && req.method === 'GET') {
     return json(res, 200, await backups.status());
   }

@@ -174,8 +174,18 @@ async function request(...args) {
 
 /* A second, independent client for the backup system. It can only list, read and write: it has no delete operation.
    `prefix` names the environment variables, e.g. 'B2_' (primary account) or 'B2_SECONDARY_' (secondary account). */
+/* Alternate variable names accepted for each account, so B2_BACKUP_* / B2_PRIMARY_* settings are not silently ignored. */
+const PREFIX_ALIASES = { B2_: ['B2_', 'B2_PRIMARY_'], B2_SECONDARY_: ['B2_SECONDARY_', 'B2_BACKUP_'] };
+const NAME_ALIASES = { BUCKET: ['BUCKET', 'BUCKET_NAME'] };
 export function createBackupClient(prefix, env = process.env) {
-  const value = name => String(env[prefix + name] || '').trim();
+  const prefixes = PREFIX_ALIASES[prefix] || [prefix];
+  const value = name => {
+    for (const p of prefixes) for (const n of NAME_ALIASES[name] || [name]) {
+      const found = String(env[p + n] || '').trim();
+      if (found) return found;
+    }
+    return '';
+  };
   const endpoint = value('ENDPOINT').replace(/\/+$/, '');
   const config = {
     keyId: value('KEY_ID'), appKey: value('APP_KEY'), bucket: value('BUCKET'), endpoint, envPrefix: prefix, timeoutMs: 60000,
@@ -189,6 +199,18 @@ export function createBackupClient(prefix, env = process.env) {
   };
   return {
     missing,
+    envPrefix: prefix,
+    /** Non-secret facts for the admin page: never the key ID or app key. */
+    describe: () => ({ bucket: config.bucket, bucketId: value('BUCKET_ID'), endpoint: endpoint ? (() => { try { return new URL(endpoint).host; } catch { return endpoint; } })() : '', region: config.region }),
+    /** Raw signed request for diagnostics: returns the HTTP response untouched. */
+    raw: (...args) => send(...args),
+    /** Deletes ONLY objects under the storage-test prefix. Real data can never be removed through this. */
+    async deleteTestObject(key) {
+      if (!/^_viora-storage-test\/[a-z0-9-]+\.txt$/.test(key)) throw new Error('Refusing to delete a non-test object');
+      const response = await send('DELETE', key);
+      if (!response.ok && response.status !== 404) throw new Error(`B2 DELETE ${response.status}`);
+      return response.status;
+    },
     /** True when both clients would use the same key or write to the same bucket, so they are not independent copies. */
     sharesAccountWith: other => other.matches(config),
     matches: theirs => theirs.keyId === config.keyId || (theirs.bucket === config.bucket && theirs.endpoint === config.endpoint),
