@@ -803,6 +803,12 @@ async function handleAdmin(req, res, u) {
   if (path === '/api/admin/storage/accounts' && req.method === 'GET') {
     return json(res, 200, { accounts: storageTester.overview() });
   }
+  if (path === '/api/admin/storage/diagnose' && req.method === 'POST') {
+    let body;
+    try { body = await readBody(req, 1e4); } catch { return json(res, 400, { error: 'Invalid JSON' }); }
+    try { return json(res, 200, await storageTester.diagnose(String(body.account || ''))); }
+    catch (error) { return json(res, error.status || 500, { error: error.message }); }
+  }
   if (path === '/api/admin/storage/test' && req.method === 'POST') {
     let body;
     try { body = await readBody(req, 1e4); } catch { return json(res, 400, { error: 'Invalid JSON' }); }

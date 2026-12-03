@@ -186,6 +186,17 @@ export function createBackupClient(prefix, env = process.env) {
     }
     return '';
   };
+  /** Which variable a setting came from and whether its raw text has stray spaces or quotes. Never the value itself. */
+  const source = name => {
+    for (const p of prefixes) for (const n of NAME_ALIASES[name] || [name]) {
+      const raw = env[p + n];
+      if (raw != null && String(raw).trim()) {
+        const text = String(raw);
+        return { variable: p + n, set: true, hasSpaces: text !== text.trim(), hasQuotes: /^\s*["'`]|["'`]\s*$/.test(text) };
+      }
+    }
+    return { variable: prefix + ((NAME_ALIASES[name] || [name])[0]), set: false, hasSpaces: false, hasQuotes: false };
+  };
   const endpoint = value('ENDPOINT').replace(/\/+$/, '');
   const config = {
     keyId: value('KEY_ID'), appKey: value('APP_KEY'), bucket: value('BUCKET'), endpoint, envPrefix: prefix, timeoutMs: 60000,
@@ -200,6 +211,15 @@ export function createBackupClient(prefix, env = process.env) {
   return {
     missing,
     envPrefix: prefix,
+    /** Variable names and safe shape facts for the configuration checker. Secrets are reduced to length and first characters. */
+    settings: () => ({
+      keyId: { ...source('KEY_ID'), length: config.keyId.length, preview: config.keyId ? config.keyId.slice(0, 6) + '…' : '' },
+      appKey: { ...source('APP_KEY'), length: config.appKey.length, startsWithK: config.appKey.startsWith('K') },
+      bucket: { ...source('BUCKET'), value: config.bucket },
+      bucketId: { ...source('BUCKET_ID'), value: value('BUCKET_ID') },
+      endpoint: { ...source('ENDPOINT'), value: endpoint },
+      region: { ...source('REGION'), value: config.region, derived: !value('REGION') && Boolean(config.region) }
+    }),
     /** Non-secret facts for the admin page: never the key ID or app key. */
     describe: () => ({ bucket: config.bucket, bucketId: value('BUCKET_ID'), endpoint: endpoint ? (() => { try { return new URL(endpoint).host; } catch { return endpoint; } })() : '', region: config.region }),
     /** Native B2 login for diagnostics. Returns only non-secret facts: account ID, S3 endpoint and the buckets this key can see. */
