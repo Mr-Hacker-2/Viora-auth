@@ -121,7 +121,7 @@ function redactKey(text, key) {
 }
 
 /* Backblaze sometimes quotes the key ID or bucket name back in its error text. Neither belongs in a log. */
-const redactSecrets = (text, config) => [config.keyId, config.appKey, config.bucket].filter(Boolean)
+const redactSecrets = (text, config) => [config.keyId, config.appKey, config.bucket].filter(value => value && value.length >= 6)
   .reduce((out, value) => out.replaceAll(value, '[redacted]'), text);
 
 async function logHttpFailure(config, method, key, response) {
@@ -202,6 +202,24 @@ export function createBackupClient(prefix, env = process.env) {
     envPrefix: prefix,
     /** Non-secret facts for the admin page: never the key ID or app key. */
     describe: () => ({ bucket: config.bucket, bucketId: value('BUCKET_ID'), endpoint: endpoint ? (() => { try { return new URL(endpoint).host; } catch { return endpoint; } })() : '', region: config.region }),
+    /** Native B2 login for diagnostics. Returns only non-secret facts: account ID, S3 endpoint and the buckets this key can see. */
+    async inspectAccount(fetchImpl = fetch) {
+      if (!config.keyId || !config.appKey) throw new Error('Key ID or application key missing');
+      const basic = Buffer.from(config.keyId + ':' + config.appKey).toString('base64');
+      const auth = await fetchImpl('https://api.backblazeb2.com/b2api/v3/b2_authorize_account', { headers: { Authorization: 'Basic ' + basic }, signal: AbortSignal.timeout(15000) });
+      const data = await auth.json().catch(() => ({}));
+      if (!auth.ok) return { ok: false, status: auth.status, code: data.code || '', message: data.message || '' };
+      const storage = data.apiInfo?.storageApi || {};
+      const allowed = storage.allowed || {};
+      let buckets = Array.isArray(allowed.buckets) ? allowed.buckets.filter(b => b && b.name).map(b => ({ id: b.id, name: b.name })) : [];
+      const restricted = buckets.length > 0;
+      if (!restricted && storage.apiUrl) {
+        const listed = await fetchImpl(storage.apiUrl + '/b2api/v3/b2_list_buckets', { method: 'POST', headers: { Authorization: data.authorizationToken, 'Content-Type': 'application/json' }, body: JSON.stringify({ accountId: data.accountId }), signal: AbortSignal.timeout(15000) });
+        const body = await listed.json().catch(() => ({}));
+        if (listed.ok && Array.isArray(body.buckets)) buckets = body.buckets.map(b => ({ id: b.bucketId, name: b.bucketName }));
+      }
+      return { ok: true, accountId: data.accountId, s3ApiUrl: storage.s3ApiUrl || '', restricted, capabilities: allowed.capabilities || [], buckets };
+    },
     /** Raw signed request for diagnostics: returns the HTTP response untouched. */
     raw: (...args) => send(...args),
     /** Deletes ONLY objects under the storage-test prefix. Real data can never be removed through this. */

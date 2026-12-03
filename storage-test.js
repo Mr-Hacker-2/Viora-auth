@@ -15,7 +15,7 @@ async function providerError(response, client) {
   const message = (text.match(/<Message>([\s\S]*?)<\/Message>/) || [])[1] || '';
   let out = `HTTP ${response.status}${code ? ' ' + code : ''}${message ? ': ' + message : ''}`;
   const info = client.describe();
-  for (const secret of [info.bucket].filter(Boolean)) out = out.replaceAll(secret, '[bucket]');
+  void info;
   return out.replace(/[\x00-\x1f]/g, ' ').slice(0, 300);
 }
 const networkError = error => (error?.name === 'TimeoutError' ? 'Request timed out' : (error?.cause?.code || error?.message || 'Network error'));
@@ -42,16 +42,33 @@ export function createStorageTester({ env = process.env, clients } = {}) {
 
   const steps = {
     async connection(id, client) {
+      let account = null;
       const auth = await step(id, 'authentication', async () => {
-        const r = await client.raw('GET', '', null, new URLSearchParams({ 'list-type': '2', 'max-keys': '1' }));
-        if (r.status === 401 || r.status === 403) return { ok: false, error: await providerError(r, client) };
-        await r.arrayBuffer().catch(() => {});
-        return { ok: true };
+        account = await client.inspectAccount();
+        if (!account.ok) return { ok: false, error: `HTTP ${account.status} ${account.code}: ${account.message}`.trim() };
+        return { ok: true, detail: `account ${account.accountId}, key ${account.restricted ? 'restricted to ' + account.buckets.map(b => b.name).join(', ') : 'covers all buckets'}` };
       });
       const bucket = await step(id, 'bucketAccess', async () => {
-        const r = await client.raw('HEAD', '');
-        if (!r.ok) return { ok: false, error: `HTTP ${r.status} on bucket HEAD (check bucket name, endpoint/region and key restrictions)` };
-        return { ok: true };
+        const info = client.describe();
+        const hints = [];
+        if (account?.ok) {
+          const exact = account.buckets.find(b => b.name === info.bucket);
+          const byId = info.bucketId && account.buckets.find(b => b.id === info.bucketId);
+          const caseOnly = !exact && account.buckets.find(b => b.name.toLowerCase() === info.bucket.toLowerCase());
+          if (byId && byId.name !== info.bucket) hints.push(`Bucket ID ${info.bucketId} is named "${byId.name}" in this account, so set the bucket variable to exactly "${byId.name}".`);
+          else if (caseOnly) hints.push(`This account has "${caseOnly.name}" (different capital letters). Bucket names must match exactly.`);
+          else if (!exact && account.buckets.length) hints.push(`No bucket named "${info.bucket}" in this account. Buckets this key can see: ${account.buckets.map(b => b.name).join(', ')}.`);
+          else if (!exact) hints.push('This key cannot see any bucket.');
+          const s3Host = account.s3ApiUrl ? new URL(account.s3ApiUrl).host : '';
+          if (s3Host && info.endpoint && s3Host !== info.endpoint) hints.push(`This account's endpoint is ${account.s3ApiUrl}, not ${info.endpoint}.`);
+          const caps = account.capabilities;
+          const needed = ['listFiles', 'readFiles', 'writeFiles', 'deleteFiles'].filter(c => caps.length && !caps.includes(c));
+          if (needed.length) hints.push('The key is missing these permissions: ' + needed.join(', ') + '.');
+        }
+        const r = await client.raw('GET', '', null, new URLSearchParams({ 'list-type': '2', 'max-keys': '1' }));
+        if (!r.ok) return { ok: false, error: [await providerError(r, client), ...hints].join(' ') };
+        await r.arrayBuffer().catch(() => {});
+        return hints.length ? { ok: true, detail: hints.join(' ') } : { ok: true };
       });
       return [auth, bucket];
     },
