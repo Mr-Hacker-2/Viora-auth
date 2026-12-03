@@ -146,3 +146,39 @@ Limitations: the job lease is read-modify-write on object storage (no compare-an
 ## Announcements, maintenance notice and feedback
 
 Stored in the private bucket (`site/config.json`, `feedback/<id>.json`). Public: `GET /api/site/notices` (live banners only) and `POST /api/feedback` (anonymous; no email, account or IP address is stored; 6 messages per hour per address; hidden `website` field is a honeypot). Admin: `GET/POST /api/admin/site`, `GET /api/admin/feedback`, `POST /api/admin/feedback/update`, `POST /api/admin/feedback/delete`. Every admin change is written to the audit log.
+
+## Backups (two Backblaze accounts)
+
+The primary account's bucket holds the live data. A backup copies every object in it (except `backups/`) into a new
+snapshot under `backups/` in each ready destination: the primary bucket, and a bucket in a second account. The
+destinations are independent, so if one fails the other is still written. Each file is downloaded again and checked
+by SHA-256 before the snapshot is marked complete. The backup code never deletes anything.
+
+| Render variable | Needed | Purpose |
+| --- | --- | --- |
+| `B2_KEY_ID`, `B2_APP_KEY`, `B2_BUCKET`, `B2_ENDPOINT` | already used | Primary account (live data and primary backups) |
+| `B2_REGION` | optional | Read from the endpoint when omitted |
+| `BACKUP_ENABLED` | `true` to turn backups on | Off by default |
+| `BACKUP_INTERVAL_HOURS` | optional | e.g. `24`. Empty means only manual runs |
+| `B2_SECONDARY_ENABLED` | `true` to turn the second account on | Off by default |
+| `B2_SECONDARY_KEY_ID`, `B2_SECONDARY_APP_KEY`, `B2_SECONDARY_BUCKET`, `B2_SECONDARY_ENDPOINT` | with the above | Secondary account |
+| `B2_SECONDARY_REGION` | optional | Read from the endpoint when omitted |
+
+Application keys need list, read and write access to their bucket. Give the secondary key no delete permission.
+
+Admin routes: `GET /api/admin/backup/status`, `POST /api/admin/backup/run`, `POST /api/admin/backup/verify`
+(`{"destination":"primary"|"secondary"}`, a restore test that downloads and checks the latest snapshot).
+
+Restore to a local folder: `node scripts/restore-backup.mjs --from secondary --out ./restored`. Putting restored files
+back into a bucket is a deliberate manual step.
+
+Things to know:
+
+- **Account deletion does not reach backups.** Snapshots keep data of accounts deleted afterwards. Decide a retention
+  rule before enabling, and after any restore do not bring back accounts that have since been deleted.
+- Each snapshot is a full copy, so storage and Backblaze transactions grow with every run. Watch Caps & Alerts: a
+  reached cap on the primary account also stops sign-in and saving.
+- If the primary account cannot be read, no new backup can be made. Earlier snapshots stay in both destinations.
+- A snapshot is not a point-in-time copy: data can change while it is being taken.
+- Website and server code live in GitHub. Secret values live in Render and are never backed up; keep your own copy.
+
