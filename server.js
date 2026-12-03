@@ -17,6 +17,7 @@ import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH }
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createSiteControl } from './site-control.js';
 import { createStorageAdmin } from './admin-storage.js';
+import { createBackupService } from './backup.js';
 
 const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_SECRET } = process.env;
 const BASE = process.env.BASE_URL || 'https://viora-auth.onrender.com';
@@ -166,6 +167,7 @@ const storageAdmin = createStorageAdmin({
   b2Ready, getBucketInfo, listObjects, listObjectVersions, deleteObjectVersion,
   audit: writeAdminAudit
 });
+const backups = createBackupService();
 async function adminAuth(req) {
   const user = await userOf(req);
   if (!user || !user.email) return { code: 401, error: 'Please sign in again.' };
@@ -796,6 +798,27 @@ async function handleAdmin(req, res, u) {
   const labsHandled = await handleLabsAdmin(req, res, u, actor, { b2Ready, getJson, putJson, getObject, putObject, readBody, audit: writeAdminAudit, cors, json: (response, code, data) => { json(response, code, data); return true; } });
   if (labsHandled) return;
   if (await siteControl.handleAdmin(req, res, u, actor)) return;
+  if (path === '/api/admin/backup/status' && req.method === 'GET') {
+    return json(res, 200, await backups.status());
+  }
+  if (path === '/api/admin/backup/run' && req.method === 'POST') {
+    if (!backups.isEnabled()) return json(res, 409, { error: 'Backups are switched off. Set BACKUP_ENABLED=true on the server.' });
+    if (backups.isRunning()) return json(res, 409, { error: 'A backup is already running.' });
+    // Runs in the background: copying and verifying can take longer than a web request should.
+    void backups.run()
+      .then(report => writeAdminAudit(actor, 'backup_run', report.snapshot, report.outcome))
+      .catch(error => console.error('[backup] manual run failed:', error?.code || 'failed'));
+    return json(res, 202, { started: true });
+  }
+  if (path === '/api/admin/backup/verify' && req.method === 'POST') {
+    let body; try { body = await readBody(req, 500); } catch { return json(res, 400, { error: 'Send JSON like {"destination": "secondary"}.' }); }
+    if (!['primary', 'secondary'].includes(body.destination)) return json(res, 400, { error: 'destination must be primary or secondary.' });
+    try {
+      const result = await backups.verify(body.destination);
+      await writeAdminAudit(actor, 'backup_restore_test', body.destination, result.ok ? 'success' : 'failed');
+      return json(res, 200, result);
+    } catch (error) { return json(res, 409, { error: 'This destination cannot be tested yet (' + (error.code || 'unavailable') + ').' }); }
+  }
   if (path === '/api/admin/storage/summary' && req.method === 'GET') {
     try { return json(res, 200, await storageAdmin.summary()); }
     catch (error) { return json(res, 503, { error: error.message || 'Backblaze storage summary is unavailable.' }); }
@@ -2033,3 +2056,4 @@ http.createServer(async (req, res) => {
   }
 }).listen(process.env.PORT || 3000);
 
+backups.startSchedule(); // does nothing unless BACKUP_ENABLED and BACKUP_INTERVAL_HOURS are set

@@ -40,7 +40,8 @@ const decodeXml = value => String(value).replace(/&(?:#(\d+)|#x([\da-f]+)|(amp|l
 
 const awsEncode = value => encodeURIComponent(String(value)).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 /** One signed request, no retry. */
-async function sendOnce(method, key, body, queryParams, contentType) {
+async function sendOnce(config, method, key, body, queryParams, contentType) {
+  const { keyId: B2_KEY_ID, appKey: B2_APP_KEY, bucket: B2_BUCKET, endpoint: ENDPOINT, region: REGION, timeoutMs = 10000 } = config;
   const host = new URL(ENDPOINT).host;
   const objectParts = key ? key.split('/') : [];
   const path = '/' + [B2_BUCKET, ...objectParts].map(awsEncode).join('/');
@@ -69,7 +70,7 @@ async function sendOnce(method, key, body, queryParams, contentType) {
   };
   if (method === 'PUT' && contentType) headers['Content-Type'] = contentType;
   const url = ENDPOINT + path + (query ? '?' + query : '');
-  return fetch(url, { method, headers, body: method === 'PUT' ? payload : undefined, signal: AbortSignal.timeout(10000) });
+  return fetch(url, { method, headers, body: method === 'PUT' ? payload : undefined, signal: AbortSignal.timeout(timeoutMs) });
 }
 
 const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
@@ -119,7 +120,11 @@ function redactKey(text, key) {
   return text.replaceAll(String(key), folderOf(key)).replaceAll(encoded, folderOf(key));
 }
 
-async function logHttpFailure(method, key, response) {
+/* Backblaze sometimes quotes the key ID or bucket name back in its error text. Neither belongs in a log. */
+const redactSecrets = (text, config) => [config.keyId, config.appKey, config.bucket].filter(Boolean)
+  .reduce((out, value) => out.replaceAll(value, '[redacted]'), text);
+
+async function logHttpFailure(config, method, key, response) {
   if (response.status === 404 && key) return;
   let code = '', message = '';
   try {
@@ -127,23 +132,23 @@ async function logHttpFailure(method, key, response) {
     code = (xml.match(/<Code>([\s\S]*?)<\/Code>/) || [])[1] || '';
     message = (xml.match(/<Message>([\s\S]*?)<\/Message>/) || [])[1] || '';
     code = singleLine(redactKey(decodeXml(code), key)).slice(0, 100);
-    message = singleLine(redactKey(decodeXml(message), key)).slice(0, 160);
+    message = singleLine(redactSecrets(redactKey(decodeXml(message), key), config)).slice(0, 160);
+    code = redactSecrets(code, config);
   } catch {
     // Keep the status and hint useful when the response body is unreadable.
   }
   console.error(
     '[b2] ' + method + ' ' + folderOf(key) + ' failed: HTTP ' + response.status +
     ' Code=' + (code || '(none)') + ' Message=' + (message || '(none)') +
-    '. ' + explainStatus(response.status, code)
+    '. ' + explainStatus(response.status, code) + (config.envPrefix === 'B2_' ? '' : ' (This is the ' + config.envPrefix + '* account.)')
   );
 }
 
-async function request(method, key, body, queryParams = null, contentType = 'application/json') {
-  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+async function requestWith(config, method, key, body, queryParams = null, contentType = 'application/json') {
   for (let attempt = 1; attempt <= 2; attempt++) {
     let response;
     try {
-      response = await sendOnce(method, key, body, queryParams, contentType);
+      response = await sendOnce(config, method, key, body, queryParams, contentType);
     } catch (error) {
       console.error('[b2] ' + method + ' ' + folderOf(key) + ' attempt ' + attempt + ' failed: ' + explainNetwork(error));
       if (attempt === 2) throw error;
@@ -151,7 +156,7 @@ async function request(method, key, body, queryParams = null, contentType = 'app
       continue;
     }
 
-    if (!response.ok) await logHttpFailure(method, key, response);
+    if (!response.ok) await logHttpFailure(config, method, key, response);
     if (attempt === 1 && RETRY_STATUS.has(response.status)) {
       await response.arrayBuffer().catch(() => {});
       await pause(600);
@@ -159,6 +164,53 @@ async function request(method, key, body, queryParams = null, contentType = 'app
     }
     return response;
   }
+}
+
+const primaryConfig = { keyId: B2_KEY_ID, appKey: B2_APP_KEY, bucket: B2_BUCKET, endpoint: ENDPOINT, region: REGION, envPrefix: 'B2_' };
+async function request(...args) {
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  return requestWith(primaryConfig, ...args);
+}
+
+/* A second, independent client for the backup system. It can only list, read and write: it has no delete operation.
+   `prefix` names the environment variables, e.g. 'B2_' (primary account) or 'B2_SECONDARY_' (secondary account). */
+export function createBackupClient(prefix, env = process.env) {
+  const value = name => String(env[prefix + name] || '').trim();
+  const endpoint = value('ENDPOINT').replace(/\/+$/, '');
+  const config = {
+    keyId: value('KEY_ID'), appKey: value('APP_KEY'), bucket: value('BUCKET'), endpoint, envPrefix: prefix, timeoutMs: 60000,
+    region: value('REGION') || (endpoint.match(/(?:s3\.|s3-)([^.]+)\.backblazeb2\.com/) || [])[1] || ''
+  };
+  const missing = ['KEY_ID', 'APP_KEY', 'BUCKET', 'ENDPOINT'].filter(name => !value(name)).map(name => prefix + name);
+  if (endpoint && !config.region) missing.push(prefix + 'REGION');
+  const send = async (...args) => {
+    if (missing.length) throw new Error('Backblaze B2 is not configured');
+    return requestWith(config, ...args);
+  };
+  return {
+    missing,
+    /** True when both clients would use the same key or write to the same bucket, so they are not independent copies. */
+    sharesAccountWith: other => other.matches(config),
+    matches: theirs => theirs.keyId === config.keyId || (theirs.bucket === config.bucket && theirs.endpoint === config.endpoint),
+    async get(key) {
+      const response = await send('GET', key);
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error(`B2 GET ${response.status}`);
+      return { body: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get('content-type') || 'application/octet-stream' };
+    },
+    async put(key, body, contentType = 'application/octet-stream') {
+      const response = await send('PUT', key, body, null, contentType);
+      if (!response.ok) throw new Error(`B2 PUT ${response.status}`);
+    },
+    async list(keyPrefix = '', token = '', maxKeys = 1000) {
+      const params = new URLSearchParams({ 'list-type': '2', 'max-keys': String(maxKeys) });
+      if (keyPrefix) params.set('prefix', keyPrefix);
+      if (token) params.set('continuation-token', token);
+      const response = await send('GET', '', null, params);
+      if (!response.ok) throw new Error(`B2 LIST ${response.status}`);
+      return parseKeyList(await response.text());
+    }
+  };
 }
 
 /** Read a JSON object. Returns null when it does not exist yet. */
@@ -206,7 +258,10 @@ export async function listKeys(prefix = '', continuationToken = '', maxKeys = 10
   if (continuationToken) params.set('continuation-token', continuationToken);
   const r = await request('GET', '', null, params);
   if (!r.ok) throw new Error('B2 LIST ' + r.status);
-  const xml = await r.text();
+  return parseKeyList(await r.text());
+}
+
+function parseKeyList(xml) {
   const unxml = decodeXml;
   const keys = [...xml.matchAll(/<Key>([\s\S]*?)<\/Key>/g)].map(match => unxml(match[1]));
   const next = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
