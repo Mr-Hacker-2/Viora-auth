@@ -22,6 +22,12 @@ const SNAPSHOT_ID = /^\d{8}T\d{9}Z-[a-f0-9]{6}$/;
 const CONFIG_NAMES = /^(B2_|BACKUP_|NVIDIA_|GOOGLE_|ADMIN_|TOKEN_SECRET$|BASE_URL$|SITE_URL$|ALLOWED_EXT$|CREDITS_ENFORCED$|GROQ_|GITHUB_TOKEN$|GRAVATAR_)/;
 
 const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
+/** On when explicitly enabled, or when its credentials are set and it was not explicitly switched off. */
+export const secondaryEnabled = env => {
+  const flag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
+  if (flag) return isOn(flag);
+  return Boolean(String(env.B2_SECONDARY_KEY_ID || env.B2_BACKUP_KEY_ID || '').trim());
+};
 const isOn = value => /^(1|true|yes|on)$/i.test(String(value || '').trim());
 const createdAt = id => `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}T${id.slice(9, 11)}:${id.slice(11, 13)}:${id.slice(13, 15)}.${id.slice(15, 18)}Z`;
 
@@ -86,7 +92,7 @@ export function createBackupService({ env = process.env, clients, now = () => ne
 
   const destinations = [
     { id: 'primary', label: 'Primary Backblaze account', client: primary, switchedOn: true },
-    { id: 'secondary', label: 'Secondary Backblaze account', client: secondary, switchedOn: isOn(env.B2_SECONDARY_ENABLED) }
+    { id: 'secondary', label: 'Secondary Backblaze account', client: secondary, switchedOn: secondaryEnabled(env) }
   ];
   /** 'ready', 'disabled', 'not_configured' or 'same_as_primary'. */
   const setup = destination => {
