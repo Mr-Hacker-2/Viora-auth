@@ -35,8 +35,16 @@ function protectedFacts(text) {
   for (const value of bare.match(/(?<![\w.])[$€£]?\d(?:[\d,]*\d)?(?:\.\d+)?%?/g) || []) facts.add('number:' + normalizeNumber(value));
   for (const value of bare.match(/\b(?:[A-Z]{2,}[A-Z0-9]*|[a-z]+[A-Z][A-Za-z0-9]*)\b/g) || []) facts.add('identifier:' + value);
   const commonSentenceStarts = new Set(['A', 'An', 'As', 'At', 'After', 'Before', 'But', 'By', 'For', 'From', 'He', 'Her', 'Here', 'I', 'In', 'It', 'On', 'She', 'So', 'That', 'The', 'Their', 'There', 'They', 'This', 'Those', 'We', 'When', 'While']);
-  for (const phrase of bare.match(/\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})*/g) || []) {
-    if (!commonSentenceStarts.has(phrase.split(/\s+/)[0])) facts.add('name:' + phrase.toLowerCase());
+  /* A capitalised word only counts as a name when capitalisation is meaningful. A single word at the start of a sentence
+     ("Yesterday we left") is capitalised by grammar, so rewording it must not be treated as losing a name. */
+  for (const match of bare.matchAll(/\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})*/g)) {
+    let words = match[0].split(/\s+/);
+    while (words.length && commonSentenceStarts.has(words[0])) words.shift();
+    if (!words.length) continue;
+    const before = bare.slice(0, match.index).trimEnd();
+    const atSentenceStart = before === '' || /[.!?:\n"“(]$/.test(before) || bare.slice(0, match.index).endsWith('\n');
+    if (words.length === 1 && atSentenceStart && words[0] === match[0]) continue;
+    facts.add('name:' + words.join(' ').toLowerCase());
   }
   return facts;
 }
@@ -49,9 +57,62 @@ export function validateHumanizeOutput(draft, output, { complete = true, malform
   const minimumWords = sourceWords ? Math.min(sourceWords, Math.max(1, Math.ceil(sourceWords * 0.55))) : 0;
   if (outputWords < minimumWords) return { ok: false, reason: 'too_short', sourceWords, outputWords, minimumWords, missing: [] };
   const before = protectedFacts(source), after = protectedFacts(result);
-  const missing = [...before].filter(fact => !after.has(fact));
+  const flat = result.toLowerCase().replace(/\s+/g, ' ');
+  // Names are checked as text, so "Paris" may move or change case without counting as lost.
+  const missing = [...before].filter(fact => !after.has(fact) && !(fact.startsWith('name:') && flat.includes(fact.slice(5))));
   if (missing.length) return { ok: false, reason: 'facts_missing', sourceWords, outputWords, minimumWords, missing };
   const addedNumbers = [...after].filter(fact => fact.startsWith('number:') && !before.has(fact));
   if (addedNumbers.length) return { ok: false, reason: 'facts_added', sourceWords, outputWords, minimumWords, missing: [], added: addedNumbers };
   return { ok: true, reason: '', sourceWords, outputWords, minimumWords, missing: [], added: [] };
+}
+
+/* ---------- AI-sounding patterns ----------
+   Stock phrases and habits that make text read as machine-written. A rewrite is only held against these when the draft did not
+   already contain them, so the writer's own words are never penalised. Pure functions, no network. */
+const TELLS = [
+  ['delve', /\bdelv(?:e|es|ed|ing)\b/gi], ['tapestry', /\btapestry\b/gi], ['testament', /\ba testament to\b/gi],
+  ['important to note', /\bit(?:'|’)?s (?:important|worth|crucial) to (?:note|mention|remember)\b|\bit is (?:important|worth|crucial) to (?:note|mention|remember)\b/gi],
+  ['today\'s world', /\bin today(?:'|’)?s (?:fast-paced|digital|modern|ever-changing|rapidly evolving)\b/gi],
+  ['realm', /\bin the (?:realm|world|landscape) of\b/gi], ['navigate', /\bnavigat(?:e|es|ing) the (?:complexities|landscape|challenges|intricacies)\b/gi],
+  ['furthermore', /\b(?:furthermore|moreover|additionally|in addition),/gi], ['leverage', /\bleverag(?:e|es|ed|ing)\b/gi], ['utilize', /\butiliz(?:e|es|ed|ing)\b/gi],
+  ['multifaceted', /\b(?:multifaceted|multi-faceted|pivotal|paramount|myriad|plethora)\b/gi],
+  ['vital role', /\bplays? an? (?:vital|crucial|key|significant|pivotal|important) role\b/gi],
+  ['underscore', /\bunderscor(?:e|es|ed|ing)\b/gi], ['foster', /\bfoster(?:s|ed|ing)?\b/gi], ['seamless', /\bseamless(?:ly)?\b/gi],
+  ['robust', /\b(?:robust|holistic|cutting-edge|game-changer|game-changing|ever-evolving|transformative)\b/gi],
+  ['unlock', /\bunlock(?:s|ed|ing)? (?:the )?(?:full )?(?:potential|power)\b/gi], ['embark', /\bembark(?:s|ed|ing)? on\b/gi],
+  ['shed light', /\bshed(?:s|ding)? light on\b|\bpav(?:e|es|ed|ing) the way\b/gi],
+  ['not only', /\bnot only\b[^.!?]{3,80}\bbut also\b/gi], ['in conclusion', /\bin conclusion,|\bin summary,|\bto sum up,/gi],
+  ['stands as', /\bstands as (?:a|an)\b|\bserves as (?:a|an)\b/gi]
+];
+const count = (text, re) => (String(text || '').match(re) || []).length;
+export function aiTellCounts(text) {
+  const counts = {};
+  for (const [name, re] of TELLS) { const n = count(text, re); if (n) counts[name] = n; }
+  const dashes = count(text, /—|\s–\s|\s--\s/g);
+  if (dashes) counts['em dash'] = dashes;
+  return counts;
+}
+/* Tells the rewrite introduced: any pattern that appears more often than in the draft. */
+export function newAiTells(draft, output) {
+  const before = aiTellCounts(draft), after = aiTellCounts(output), added = [];
+  for (const [name, n] of Object.entries(after)) {
+    const allowed = name === 'em dash' ? Math.max(1, before[name] || 0) : (before[name] || 0);
+    if (n > allowed) added.push(name);
+  }
+  return added;
+}
+/* Sentences of near-identical length are a strong machine signal. Only judged on 8+ sentences. */
+export function sentenceRhythm(text) {
+  const lengths = String(text || '').split(/(?<=[.!?])\s+/).map(sentence => humanizeWordCount(sentence)).filter(Boolean);
+  if (lengths.length < 8) return { sentences: lengths.length, variation: null };
+  const mean = lengths.reduce((a, b) => a + b, 0) / lengths.length;
+  const sd = Math.sqrt(lengths.reduce((a, b) => a + (b - mean) ** 2, 0) / lengths.length);
+  return { sentences: lengths.length, variation: sd / mean };
+}
+/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat }. */
+export function checkHumanStyle(draft, output) {
+  const tells = newAiTells(draft, output);
+  const rhythm = sentenceRhythm(output), source = sentenceRhythm(draft);
+  const flat = rhythm.variation != null && rhythm.variation < 0.3 && (source.variation == null || rhythm.variation < source.variation * 0.85);
+  return { ok: tells.length === 0 && !flat, tells, flat, variation: rhythm.variation };
 }

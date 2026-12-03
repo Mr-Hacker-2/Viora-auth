@@ -48,3 +48,36 @@ test('extracts the exact JSON draft from the Studio prompt and tolerates legacy 
   assert.equal(extractHumanizeDraft('truncated JSON data: {"draft":"x"'), null);
   assert.equal(humanizeWordCount('One café has 2 items.'), 5);
 });
+
+import { aiTellCounts, checkHumanStyle, newAiTells, sentenceRhythm } from '../humanize-control.js';
+
+test('rewording a sentence-initial word is not treated as losing a name', () => {
+  const draft = 'Yesterday we drove to Paris with Maria. However, the trip took 6 hours. Later, Maria slept.';
+  const good = 'We drove to Paris with Maria yesterday. The trip took 6 hours, though, and Maria slept later.';
+  assert.equal(validateHumanizeOutput(draft, good).ok, true);
+  const swapped = validateHumanizeOutput(draft, 'We drove to Lyon with Anna yesterday. The trip took 6 hours, though, and she slept later.');
+  assert.equal(swapped.ok, false);
+  assert.equal(swapped.reason, 'facts_missing', 'a real name change is still caught');
+  assert.deepEqual(swapped.missing.sort(), ['name:maria', 'name:paris']);
+});
+
+test('names may move or change case but must still be present', () => {
+  const draft = 'The report from the Federal Reserve arrived on Monday and surprised Goldman Sachs.';
+  assert.equal(validateHumanizeOutput(draft, 'Goldman Sachs was surprised when the report from the Federal Reserve arrived on Monday.').ok, true);
+});
+
+test('stock machine phrases are caught only when the rewrite adds them', () => {
+  assert.deepEqual(newAiTells('We changed the plan.', 'Furthermore, we leveraged a robust, seamless plan.').sort(), ['furthermore', 'leverage', 'robust', 'seamless']);
+  assert.deepEqual(newAiTells('We leverage this tool daily.', 'We leverage this tool every day.'), [], 'the writer\'s own words are not penalised');
+  assert.deepEqual(newAiTells('One idea.', 'One idea — and another — and a third — done.'), ['em dash']);
+  assert.equal(aiTellCounts('It is important to note that it plays a crucial role.')['important to note'], 1);
+});
+
+test('even sentence lengths are flagged, uneven ones are not', () => {
+  const even = Array.from({ length: 10 }, () => 'The system handles every request in the queue.').join(' ');
+  const uneven = 'It works. Honestly, the whole thing took me three evenings and a lot of coffee to get right. Fine. We shipped it on a Friday, which nobody recommends. Then it broke. We fixed that by Monday morning, after a long weekend of rolling things back and forth. Good enough. I would do it again.';
+  assert.ok(sentenceRhythm(even).variation < 0.05);
+  assert.equal(checkHumanStyle('A plain draft here.', even).flat, true);
+  assert.equal(checkHumanStyle('A plain draft here.', uneven).ok, true);
+  assert.equal(sentenceRhythm('Too short. Only two.').variation, null);
+});

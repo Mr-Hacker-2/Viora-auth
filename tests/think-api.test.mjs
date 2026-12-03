@@ -32,7 +32,7 @@ function startMockProvider() {
       return res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }));
     }
     const repair = system.includes('SELF-CORRECTION');
-    const humanizer = system.includes('You are Viora Writing Studio');
+    const humanizer = system.includes('You are Viora Humanizer');
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write(sse({ choices: [{ delta: { role: 'assistant', reasoning_content: 'PRIVATE-REASONING step one' } }] }));
     res.write(sse({ choices: [{ delta: { content: humanizer ? 'hello ' : repair ? 'Improved ' : 'Draft ' } }] }));
