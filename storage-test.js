@@ -127,6 +127,114 @@ export function createStorageTester({ env = process.env, clients } = {}) {
     return { account: id, ok: results.every(r => r.ok), results };
   }
 
+
+  /** Checks every setting of one account and says which variable is wrong and what to put in it. Writes nothing. */
+  async function diagnose(id) {
+    const account = accounts[id];
+    if (!account) throw Object.assign(new Error('Unknown account'), { status: 400 });
+    const client = account.client, cfg = client.settings();
+    const checks = [];
+    const add = (setting, variable, status, message, fix = '') => checks.push({ setting, variable, status, message, fix });
+    const hygiene = (label, item) => {
+      if (item.hasQuotes) add(label, item.variable, 'wrong', 'The value starts or ends with a quote mark.', 'Remove the quotes. Render values are pasted without quotes.');
+      else if (item.hasSpaces) add(label, item.variable, 'warning', 'The value has a space or line break before or after it.', 'Re-paste the value without spaces. (The server trims it, so this alone is not the problem.)');
+    };
+
+    if (id === 'secondary') {
+      const flag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
+      if (flag && !/^(1|true|yes|on)$/i.test(flag)) add('Switched on', 'B2_SECONDARY_ENABLED', 'wrong', `It is set to "${flag}", which turns the backup account off.`, 'Set B2_SECONDARY_ENABLED=true, or delete the variable.');
+    }
+
+    // Key ID
+    if (!cfg.keyId.set) add('Key ID', cfg.keyId.variable, 'missing', 'Not set.', 'Copy the keyID shown when you created the application key in Backblaze → Application Keys.');
+    else {
+      hygiene('Key ID', cfg.keyId);
+      if (cfg.keyId.length !== 12 && cfg.keyId.length !== 25)
+        add('Key ID', cfg.keyId.variable, 'warning', `It is ${cfg.keyId.length} characters long. Backblaze key IDs are 25 characters (or 12 for the master key).`, 'Check that you copied the keyID, not the key name or the application key.');
+    }
+    // Application key
+    if (!cfg.appKey.set) add('Application key', cfg.appKey.variable, 'missing', 'Not set.', 'Backblaze shows the applicationKey only once, when the key is created. Create a new key if you no longer have it.');
+    else {
+      hygiene('Application key', cfg.appKey);
+      if (cfg.appKey.length !== 31) add('Application key', cfg.appKey.variable, 'warning', `It is ${cfg.appKey.length} characters long. Backblaze application keys are 31 characters.`, 'Check that the whole applicationKey was copied.');
+    }
+    // Independence
+    if (id === 'secondary' && !accounts.primary.client.missing.length && !client.missing.length && client.sharesAccountWith(accounts.primary.client))
+      add('Independent backup', cfg.keyId.variable, 'wrong', 'The secondary uses the same key ID or the same bucket as the primary, so it is not a separate backup.', 'Use a key and bucket from your second Backblaze account.');
+
+    // Native login: proves the key pair and tells us the real buckets, endpoint and permissions.
+    let info = null;
+    if (cfg.keyId.set && cfg.appKey.set) {
+      try { info = await client.inspectAccount(); }
+      catch (error) { add('Key ID + application key', cfg.keyId.variable, 'unknown', 'Could not reach Backblaze to check the key: ' + networkError(error)); }
+      if (info && !info.ok) {
+        add('Key ID + application key', cfg.keyId.variable + ' / ' + cfg.appKey.variable, 'wrong',
+          `Backblaze refused the key: HTTP ${info.status} ${info.code} ${info.message}`.trim(),
+          'The two values do not belong together, or the key was deleted. Create a new application key and paste both its keyID and applicationKey.');
+        info = null;
+      } else if (info) add('Key ID + application key', cfg.keyId.variable + ' / ' + cfg.appKey.variable, 'ok', `Backblaze accepted the key (account ${info.accountId}).`);
+    }
+
+    // Bucket name and ID
+    if (!cfg.bucket.set) add('Bucket name', cfg.bucket.variable, 'missing', 'Not set.', 'Copy the bucket name from Backblaze → Buckets.');
+    else {
+      hygiene('Bucket name', cfg.bucket);
+      if (info) {
+        const names = info.buckets.map(b => b.name);
+        const exact = info.buckets.find(b => b.name === cfg.bucket.value);
+        const byId = cfg.bucketId.value && info.buckets.find(b => b.id === cfg.bucketId.value);
+        const caseOnly = !exact && info.buckets.find(b => b.name.toLowerCase() === cfg.bucket.value.toLowerCase());
+        if (exact) add('Bucket name', cfg.bucket.variable, 'ok', `"${cfg.bucket.value}" exists and this key can use it.`);
+        else if (byId) add('Bucket name', cfg.bucket.variable, 'wrong', `"${cfg.bucket.value}" is not in this account.`, `Set ${cfg.bucket.variable} to exactly: ${byId.name}`);
+        else if (caseOnly) add('Bucket name', cfg.bucket.variable, 'wrong', `The capital letters differ from the real bucket.`, `Set ${cfg.bucket.variable} to exactly: ${caseOnly.name}`);
+        else if (names.length) add('Bucket name', cfg.bucket.variable, 'wrong', `"${cfg.bucket.value}" is not a bucket this key can use.`, `Buckets this key can see: ${names.join(', ')}. Use one of them, or create the key again with access to the right bucket${info.restricted ? ' (this key is restricted to specific buckets)' : ''}. If the bucket is in your other Backblaze account, this key cannot reach it.`);
+        else add('Bucket name', cfg.bucket.variable, 'wrong', 'This key cannot see any bucket.', 'Create a bucket in this Backblaze account, or create a key with access to it.');
+      }
+    }
+    if (cfg.bucketId.set && info) {
+      const match = info.buckets.find(b => b.id === cfg.bucketId.value);
+      if (!match) add('Bucket ID', cfg.bucketId.variable, 'wrong', 'No bucket with this ID is in this account.', 'Copy the Bucket ID from Backblaze → Buckets, or delete this variable (it is only shown on the admin page).');
+      else if (cfg.bucket.set && match.name !== cfg.bucket.value) add('Bucket ID', cfg.bucketId.variable, 'warning', `This ID belongs to "${match.name}", not to "${cfg.bucket.value}".`, `Make ${cfg.bucket.variable} and ${cfg.bucketId.variable} point at the same bucket.`);
+      else add('Bucket ID', cfg.bucketId.variable, 'ok', 'Matches the bucket name.');
+    }
+
+    // Endpoint and region
+    if (!cfg.endpoint.set) add('Endpoint', cfg.endpoint.variable, 'missing', 'Not set.', info?.s3ApiUrl ? `Set ${cfg.endpoint.variable} to: ${info.s3ApiUrl}` : 'Copy the Endpoint from the bucket page in Backblaze and put https:// in front of it.');
+    else {
+      hygiene('Endpoint', cfg.endpoint);
+      let url = null;
+      try { url = new URL(cfg.endpoint.value); } catch {}
+      if (!url || url.protocol !== 'https:') add('Endpoint', cfg.endpoint.variable, 'wrong', 'It is not a full https:// address.', info?.s3ApiUrl ? `Set ${cfg.endpoint.variable} to: ${info.s3ApiUrl}` : 'It should look like https://s3.us-east-005.backblazeb2.com');
+      else if (info?.s3ApiUrl && new URL(info.s3ApiUrl).host !== url.host) add('Endpoint', cfg.endpoint.variable, 'wrong', `This account lives at ${info.s3ApiUrl}, not ${url.origin}.`, `Set ${cfg.endpoint.variable} to: ${info.s3ApiUrl}`);
+      else add('Endpoint', cfg.endpoint.variable, 'ok', info ? 'Matches this account.' : 'Looks valid.');
+      const fromUrl = url && (url.host.match(/(?:s3\.|s3-)([^.]+)\.backblazeb2\.com/) || [])[1];
+      if (cfg.region.set && fromUrl && cfg.region.value !== fromUrl) add('Region', cfg.region.variable, 'wrong', `"${cfg.region.value}" does not match the endpoint's region "${fromUrl}".`, `Set ${cfg.region.variable} to ${fromUrl}, or delete it (it is read from the endpoint).`);
+      else if (cfg.region.value) add('Region', cfg.region.variable, 'ok', cfg.region.derived ? `Read from the endpoint: ${cfg.region.value}.` : 'Matches the endpoint.');
+      else add('Region', cfg.region.variable, 'missing', 'Could not be read from the endpoint.', `Set ${cfg.region.variable}, e.g. us-east-005.`);
+    }
+
+    // Permissions
+    if (info) {
+      const need = { listFiles: 'list', readFiles: 'read', writeFiles: 'write', deleteFiles: 'delete (only for test files)' };
+      const lacking = Object.keys(need).filter(c => info.capabilities.length && !info.capabilities.includes(c));
+      const essential = lacking.filter(c => c !== 'deleteFiles');
+      if (lacking.length) add('Key permissions', cfg.appKey.variable, essential.length ? 'wrong' : 'warning', 'The key cannot ' + lacking.map(c => need[c]).join(', ') + '.', 'Create a new application key with Read and Write access, then update both key variables.');
+      else add('Key permissions', cfg.appKey.variable, 'ok', 'Can list, read, write and delete.');
+    }
+
+    // Final proof: the same S3 request the app makes.
+    if (!client.missing.length) {
+      try {
+        const r = await client.raw('GET', '', null, new URLSearchParams({ 'list-type': '2', 'max-keys': '1' }));
+        if (r.ok) { await r.arrayBuffer().catch(() => {}); add('Live bucket access', '', 'ok', 'The app can open the bucket.'); }
+        else add('Live bucket access', '', 'wrong', 'Backblaze said: ' + await providerError(r, client), 'Fix the items marked ❌ above, save in Render, wait for the redeploy, then check again.');
+      } catch (error) { add('Live bucket access', '', 'wrong', 'Could not connect: ' + networkError(error), `Check ${cfg.endpoint.variable}.`); }
+    }
+
+    const bad = checks.filter(c => c.status === 'wrong' || c.status === 'missing');
+    return { account: id, label: account.label, ok: bad.length === 0, toFix: [...new Set(bad.map(c => c.variable).filter(Boolean))], checks, checkedAt: new Date().toISOString() };
+  }
+
   function overview() {
     const [p, s] = [accounts.primary.client, accounts.secondary.client];
     const shared = !p.missing.length && !s.missing.length && s.sharesAccountWith(p);
@@ -139,5 +247,5 @@ export function createStorageTester({ env = process.env, clients } = {}) {
     }));
   }
 
-  return { test, overview };
+  return { test, overview, diagnose };
 }
