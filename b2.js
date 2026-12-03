@@ -242,6 +242,12 @@ export function createBackupClient(prefix, env = process.env) {
     },
     /** Raw signed request for diagnostics: returns the HTTP response untouched. */
     raw: (...args) => send(...args),
+    /** Deletes ONLY failover bookkeeping markers. */
+    async deleteMarker(key) {
+      if (!/^_viora-failover\/pending\/[a-f0-9]{64}\.json$/.test(key)) throw new Error('Refusing to delete a non-marker object');
+      const response = await send('DELETE', key);
+      if (!response.ok && response.status !== 404) throw new Error(`B2 DELETE ${response.status}`);
+    },
     /** Deletes ONLY objects under the storage-test prefix. Real data can never be removed through this. */
     async deleteTestObject(key) {
       if (!/^_viora-storage-test\/[a-z0-9-]+\.txt$/.test(key)) throw new Error('Refusing to delete a non-test object');
@@ -273,36 +279,304 @@ export function createBackupClient(prefix, env = process.env) {
   };
 }
 
-/** Read a JSON object. Returns null when it does not exist yet. */
+/* ───────────── Automatic failover to the secondary account ─────────────
+   - Primary stays the default for every read and write.
+   - Every write is also copied to the secondary bucket under the same name (a live mirror).
+   - If the primary is down, capped, or refusing requests, reads and writes go to the secondary.
+   - A write that landed only on the secondary is remembered (in memory and as a small marker
+     object in the secondary bucket) and copied back to the primary once it recovers.
+   - A write is reported successful only if at least one account stored it. If both fail, it throws.
+   Keys under backups/ and _viora-storage-test/ are never mirrored. Turn it off with B2_FAILOVER_ENABLED=false. */
+const MARKERS = '_viora-failover/pending/';
+const PRIMARY_DOWN_MS = 60000;
+const failoverStatus = status => status === 401 || status === 403 || RETRY_STATUS.has(status);
+const skipMirror = key => !key || key.startsWith('backups/') || key.startsWith('_viora-storage-test/') || key.startsWith('_viora-failover/');
+const markerKey = key => MARKERS + sha256(key) + '.json';
+
+export function createFailover({ env = process.env, primarySend, primaryList = async () => ({ keys: [], truncated: false }), secondary, log = console, now = () => Date.now() } = {}) {
+  const flag = String(env.B2_FAILOVER_ENABLED ?? '').trim();
+  const secondaryFlag = String(env.B2_SECONDARY_ENABLED ?? env.B2_BACKUP_ENABLED ?? '').trim();
+  const secondaryOn = secondaryFlag ? /^(1|true|yes|on)$/i.test(secondaryFlag) : true;
+  const independent = !secondary.missing.length && !(secondary.sameAsPrimary?.());
+  const enabled = independent && secondaryOn && (flag ? /^(1|true|yes|on)$/i.test(flag) : true);
+
+  let primaryDownUntil = 0, lastPrimaryError = '', lastFailoverAt = null;
+  const pending = new Map();      // key -> { op: 'put' | 'delete', at } : newest copy is only on the secondary
+  const mirrorRetry = new Map();  // key -> 'put' | 'delete' : secondary missed a write the primary has
+  const counters = { primaryFailures: 0, servedBySecondary: 0, writesOnlyOnSecondary: 0, mirrorFailures: 0, resynced: 0 };
+  let markersLoaded = false;
+
+  const primaryDown = () => now() < primaryDownUntil;
+  const markPrimaryDown = reason => {
+    counters.primaryFailures += 1;
+    lastPrimaryError = reason;
+    if (!primaryDown()) log.error('[b2-failover] primary unavailable (' + reason + '), using the secondary account for ' + PRIMARY_DOWN_MS / 1000 + 's');
+    primaryDownUntil = now() + PRIMARY_DOWN_MS;
+    lastFailoverAt = new Date(now()).toISOString();
+  };
+
+  /** Primary request. Returns { response } or { failover: reason } when the secondary should be used instead. */
+  async function tryPrimary(method, key, body, contentType) {
+    if (enabled && primaryDown()) return { failover: 'primary marked down' };
+    try {
+      const response = await primarySend(method, key, body, null, contentType);
+      if (enabled && failoverStatus(response.status)) {
+        await response.arrayBuffer().catch(() => {});
+        markPrimaryDown('HTTP ' + response.status);
+        return { failover: 'HTTP ' + response.status };
+      }
+      return { response };
+    } catch (error) {
+      if (!enabled) throw error;
+      markPrimaryDown(error?.name === 'TimeoutError' ? 'timeout' : (error?.cause?.code || 'network error'));
+      return { failover: 'network' };
+    }
+  }
+
+  async function saveMarker(key, op) {
+    pending.set(key, { op, at: new Date(now()).toISOString() });
+    try { await secondary.raw('PUT', markerKey(key), JSON.stringify({ key, op, at: pending.get(key).at }), null, 'application/json'); }
+    catch { log.error('[b2-failover] could not store the resync marker; it is kept in memory'); }
+  }
+  async function clearMarker(key) {
+    pending.delete(key);
+    try { await secondary.deleteMarker(markerKey(key)); } catch {}
+  }
+
+  /** Load markers left by a previous server run, so a restart does not forget unsynced writes. */
+  async function loadMarkers() {
+    if (!enabled || markersLoaded) return;
+    markersLoaded = true;
+    try {
+      let token = '';
+      do {
+        const page = await secondary.list(MARKERS, token);
+        for (const mk of page.keys) {
+          const stored = await secondary.get(mk).catch(() => null);
+          try { const m = JSON.parse(stored.body.toString('utf8')); if (m?.key && !pending.has(m.key)) pending.set(m.key, { op: m.op === 'delete' ? 'delete' : 'put', at: m.at }); } catch {}
+        }
+        token = page.truncated ? page.nextToken : '';
+      } while (token);
+    } catch (error) { markersLoaded = false; log.error('[b2-failover] could not read resync markers: ' + (error?.message || 'error')); }
+  }
+
+  async function mirror(method, key, body, contentType) {
+    if (!enabled || skipMirror(key)) return;
+    try {
+      const r = await secondary.raw(method, key, body, null, contentType);
+      if (!r.ok && !(method === 'DELETE' && r.status === 404)) throw new Error('HTTP ' + r.status);
+      mirrorRetry.delete(key);
+    } catch (error) {
+      counters.mirrorFailures += 1;
+      mirrorRetry.set(key, method === 'DELETE' ? 'delete' : 'put');
+      log.error('[b2-failover] secondary copy failed (' + (error?.message || 'error') + '); will retry');
+    }
+  }
+
+  async function get(key) {
+    await loadMarkers();
+    // The newest version is only on the secondary: read it there first.
+    if (enabled && pending.has(key)) {
+      if (pending.get(key).op === 'delete') return { status: 404 };
+      const r = await secondary.raw('GET', key);
+      if (r.ok || r.status === 404) { counters.servedBySecondary += 1; return { response: r, from: 'secondary' }; }
+    }
+    const first = await tryPrimary('GET', key);
+    if (first.response) return { response: first.response, from: 'primary' };
+    if (skipMirror(key)) throw new Error('B2 GET 503');
+    const r = await secondary.raw('GET', key);
+    counters.servedBySecondary += 1;
+    return { response: r, from: 'secondary' };
+  }
+
+  async function put(key, body, contentType) {
+    await loadMarkers();
+    const first = await tryPrimary('PUT', key, body, contentType);
+    if (first.response) {
+      if (!first.response.ok) return { response: first.response };
+      await mirror('PUT', key, body, contentType);
+      if (pending.has(key)) await clearMarker(key); // primary now holds the newest copy
+      return { response: first.response, stored: enabled && !skipMirror(key) && !mirrorRetry.has(key) ? 'both' : 'primary' };
+    }
+    if (skipMirror(key)) throw new Error('B2 PUT 503');
+    const r = await secondary.raw('PUT', key, body, null, contentType);
+    if (!r.ok) throw new Error('B2 PUT ' + r.status + ' (primary and secondary both failed)');
+    counters.writesOnlyOnSecondary += 1;
+    await saveMarker(key, 'put');
+    return { response: r, stored: 'secondary' };
+  }
+
+  async function del(key) {
+    await loadMarkers();
+    const first = await tryPrimary('DELETE', key);
+    if (first.response) {
+      if (!first.response.ok && first.response.status !== 404) return { response: first.response };
+      await mirror('DELETE', key);
+      if (pending.has(key)) await clearMarker(key);
+      return { response: first.response };
+    }
+    if (skipMirror(key)) throw new Error('B2 DELETE 503');
+    const r = await secondary.raw('DELETE', key);
+    if (!r.ok && r.status !== 404) throw new Error('B2 DELETE ' + r.status + ' (primary and secondary both failed)');
+    await saveMarker(key, 'delete');
+    return { response: r };
+  }
+
+  /** Copy writes made during an outage back to the primary, and retry missed mirror copies. Verifies by SHA-256. */
+  async function resync() {
+    if (!enabled || primaryDown()) return { skipped: true };
+    await loadMarkers();
+    const result = { copiedToPrimary: 0, mirrored: 0, failed: 0 };
+    for (const [key, item] of [...pending]) {
+      try {
+        if (item.op === 'delete') {
+          const r = await primarySend('DELETE', key);
+          if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
+        } else {
+          const src = await secondary.raw('GET', key);
+          if (src.status === 404) { await clearMarker(key); continue; }
+          if (!src.ok) throw new Error('secondary HTTP ' + src.status);
+          const body = Buffer.from(await src.arrayBuffer());
+          const type = src.headers.get('content-type') || 'application/octet-stream';
+          const w = await primarySend('PUT', key, body, null, type);
+          if (!w.ok) throw new Error('primary HTTP ' + w.status);
+          const check = await primarySend('GET', key);
+          const back = check.ok ? Buffer.from(await check.arrayBuffer()) : null;
+          if (!back || sha256(back) !== sha256(body)) throw new Error('verification mismatch');
+        }
+        await clearMarker(key);
+        counters.resynced += 1; result.copiedToPrimary += 1;
+      } catch (error) {
+        result.failed += 1;
+        log.error('[b2-failover] resync to primary failed: ' + (error?.message || 'error'));
+        if (/HTTP (401|403|5\d\d)|network|fetch failed/i.test(error?.message || '')) { markPrimaryDown('resync failed'); break; }
+      }
+    }
+    for (const [key, op] of [...mirrorRetry]) {
+      try {
+        if (op === 'delete') { await mirror('DELETE', key); }
+        else {
+          const src = await primarySend('GET', key);
+          if (src.status === 404) { mirrorRetry.delete(key); continue; }
+          if (!src.ok) throw new Error('primary HTTP ' + src.status);
+          await mirror('PUT', key, Buffer.from(await src.arrayBuffer()), src.headers.get('content-type') || 'application/octet-stream');
+        }
+        if (!mirrorRetry.has(key)) result.mirrored += 1; else result.failed += 1;
+      } catch { result.failed += 1; }
+    }
+    return result;
+  }
+
+  /** Admin-approved one-off copy of existing data to the secondary. Copies only objects the secondary does not
+      have yet, verifies each by SHA-256, never overwrites and never deletes. Runs in the background. */
+  const seed = { running: false, startedAt: null, finishedAt: null, scanned: 0, copied: 0, alreadyThere: 0, failed: 0, lastError: '' };
+  async function seedSecondary() {
+    if (!enabled) throw Object.assign(new Error('Failover is not enabled'), { status: 409 });
+    if (seed.running) throw Object.assign(new Error('The copy is already running'), { status: 409 });
+    if (primaryDown()) throw Object.assign(new Error('The primary is unavailable right now'), { status: 409 });
+    Object.assign(seed, { running: true, startedAt: new Date(now()).toISOString(), finishedAt: null, scanned: 0, copied: 0, alreadyThere: 0, failed: 0, lastError: '' });
+    (async () => {
+      try {
+        let token = '';
+        do {
+          const page = await primaryList('', token);
+          for (const key of page.keys) {
+            if (skipMirror(key)) continue;
+            seed.scanned += 1;
+            try {
+              const head = await secondary.raw('HEAD', key);
+              if (head.ok) { seed.alreadyThere += 1; continue; }
+              if (head.status !== 404) throw new Error('secondary HTTP ' + head.status);
+              const src = await primarySend('GET', key);
+              if (src.status === 404) continue;
+              if (!src.ok) throw new Error('primary HTTP ' + src.status);
+              const body = Buffer.from(await src.arrayBuffer());
+              const w = await secondary.raw('PUT', key, body, null, src.headers.get('content-type') || 'application/octet-stream');
+              if (!w.ok) throw new Error('secondary HTTP ' + w.status);
+              const back = await secondary.raw('GET', key);
+              if (!back.ok || sha256(Buffer.from(await back.arrayBuffer())) !== sha256(body)) throw new Error('verification mismatch');
+              seed.copied += 1;
+            } catch (error) { seed.failed += 1; seed.lastError = error?.message || 'error'; }
+          }
+          token = page.truncated ? page.nextToken : '';
+        } while (token);
+      } catch (error) { seed.lastError = 'listing failed: ' + (error?.message || 'error'); }
+      finally { seed.running = false; seed.finishedAt = new Date(now()).toISOString(); log.log('[b2-failover] existing-data copy finished: ' + seed.copied + ' copied, ' + seed.alreadyThere + ' already there, ' + seed.failed + ' failed'); }
+    })();
+    return { started: true };
+  }
+
+  function startResync(intervalMs = 5 * 60e3) {
+    if (!enabled) return null;
+    const timer = setInterval(() => resync().catch(() => {}), intervalMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  const status = () => ({
+    enabled,
+    reason: enabled ? '' : !independent ? (secondary.missing.length ? 'secondary_not_configured' : 'secondary_same_as_primary') : !secondaryOn ? 'secondary_switched_off' : 'failover_switched_off',
+    activeForReads: enabled && primaryDown() ? 'secondary' : 'primary',
+    primaryDownUntil: primaryDown() ? new Date(primaryDownUntil).toISOString() : null,
+    lastPrimaryError, lastFailoverAt,
+    waitingToCopyBackToPrimary: pending.size,
+    waitingToCopyToSecondary: mirrorRetry.size,
+    counters: { ...counters },
+    existingDataCopy: { ...seed }
+  });
+
+  return { get, put, del, resync, startResync, seedSecondary, status, isEnabled: () => enabled };
+}
+
+let failover = null;
+const getFailover = () => {
+  if (!failover) {
+    const secondary = createBackupClient('B2_SECONDARY_');
+    secondary.sameAsPrimary = () => secondary.matches(primaryConfig);
+    failover = createFailover({ primarySend: (...args) => request(...args), primaryList: (prefix, token) => listKeys(prefix, token), secondary });
+  }
+  return failover;
+};
+export const storageFailoverStatus = () => getFailover().status();
+export const resyncStorage = () => getFailover().resync();
+export const startStorageResync = interval => getFailover().startResync(interval);
+export const copyExistingDataToSecondary = () => getFailover().seedSecondary();
+
+/** Read a JSON object. Returns null when it does not exist yet. Falls back to the secondary account. */
 export async function getJson(key) {
-  const r = await request('GET', key);
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  const { response: r } = await getFailover().get(key);
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`B2 GET ${r.status}`);
   return JSON.parse(await r.text());
 }
 
-/** Create or replace a JSON object. */
+/** Create or replace a JSON object on the primary and its mirror (or the secondary alone during an outage). */
 export async function putJson(key, obj) {
-  const r = await request('PUT', key, JSON.stringify(obj));
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  const { response: r } = await getFailover().put(key, JSON.stringify(obj), 'application/json');
   if (!r.ok) throw new Error(`B2 PUT ${r.status}`);
 }
 
 /** Store a bounded binary object using the same private bucket and server-side key. */
 export async function putObject(key, body, contentType = 'application/octet-stream') {
-  const r = await request('PUT', key, body, null, contentType);
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  const { response: r } = await getFailover().put(key, body, contentType);
   if (!r.ok) throw new Error(`B2 PUT ${r.status}`);
 }
 
 /** Read a private object. The caller must enforce per-account ownership before returning it. */
 export async function getObject(key) {
-  const r = await request('GET', key);
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  const { response: r } = await getFailover().get(key);
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`B2 GET ${r.status}`);
   return r;
 }
 
 export async function deleteObject(key) {
-  const r = await request('DELETE', key);
+  if (!b2Ready()) throw new Error('Backblaze B2 is not configured');
+  const { response: r } = await getFailover().del(key);
   if (!r.ok && r.status !== 404) throw new Error(`B2 DELETE ${r.status}`);
 }
 

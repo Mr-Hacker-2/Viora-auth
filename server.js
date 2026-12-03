@@ -1,6 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import { storageFailoverStatus, resyncStorage, startStorageResync, copyExistingDataToSecondary } from './b2.js';
 import { b2Ready, getJson, putJson, userKey, listKeys, listObjects, getBucketInfo, putObject, getObject, deleteObject, listObjectVersions, deleteObjectVersion } from './b2.js';
 import { QUESTIONS, cleanAnswers, profileText } from './profile.js';
 import { contextualResearchQuery, heuristicResearchDecision, researchLimits, researchMode, researchReviewRequiresRetry, shouldReviewResearchAnswer } from './research.js';
@@ -801,7 +802,19 @@ async function handleAdmin(req, res, u) {
   if (labsHandled) return;
   if (await siteControl.handleAdmin(req, res, u, actor)) return;
   if (path === '/api/admin/storage/accounts' && req.method === 'GET') {
-    return json(res, 200, { accounts: storageTester.overview() });
+    return json(res, 200, { accounts: storageTester.overview(), failover: storageFailoverStatus() });
+  }
+  if (path === '/api/admin/storage/failover/resync' && req.method === 'POST') {
+    const result = await resyncStorage();
+    await writeAdminAudit(actor, 'storage_resync', '', result.failed ? 'partial' : 'success');
+    return json(res, 200, { result, failover: storageFailoverStatus() });
+  }
+  if (path === '/api/admin/storage/failover/copy-existing' && req.method === 'POST') {
+    try {
+      const result = await copyExistingDataToSecondary();
+      await writeAdminAudit(actor, 'storage_copy_existing', '', 'started');
+      return json(res, 202, { ...result, failover: storageFailoverStatus() });
+    } catch (error) { return json(res, error.status || 500, { error: error.message }); }
   }
   if (path === '/api/admin/storage/diagnose' && req.method === 'POST') {
     let body;
@@ -2095,4 +2108,5 @@ http.createServer(async (req, res) => {
   }
 }).listen(process.env.PORT || 3000);
 
+startStorageResync(); // copies outage-time writes back to the primary every 5 minutes
 backups.startSchedule(); // does nothing unless BACKUP_ENABLED and BACKUP_INTERVAL_HOURS are set
