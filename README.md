@@ -151,3 +151,14 @@ Things to know:
 - A snapshot is not a point-in-time copy: data can change while it is being taken.
 - Website and server code live in GitHub. Secret values live in Render and are never backed up; keep your own copy.
 
+
+## Automatic storage failover
+
+When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACKUP_*`) and uses a different key and bucket, failover is on:
+
+- The primary stays the default. Every save is also copied to the secondary bucket under the same name.
+- If the primary answers 401/403 (including a reached download or transaction cap), 408, 429 or 5xx, or cannot be reached, reads and writes use the secondary for 60 seconds, then the primary is tried again.
+- Saves made only on the secondary are remembered (marker objects under `_viora-failover/pending/` in the secondary bucket) and copied back to the primary every 5 minutes, verified by SHA-256.
+- A save fails with an error if neither account stored it.
+- Data created before failover existed is only on the primary. Copy it once from Admin → Storage & Backups → "Copy existing data to the secondary". This copies only missing files and never overwrites or deletes.
+- Switch off with `B2_FAILOVER_ENABLED=false`.
