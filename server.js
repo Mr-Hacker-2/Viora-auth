@@ -16,6 +16,7 @@ import { accountFlowDecision } from './auth-flow.js';
 import { clientIp, seenUpdate, cleanLocation, locationPrompt, adminLocation, NO_LOCATION_PROMPT } from './visitor.js';
 import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH } from './password.js';
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
+import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createSiteControl } from './site-control.js';
 import { createStorageAdmin } from './admin-storage.js';
@@ -147,8 +148,11 @@ async function recordSeen(email, ip) {
   if (hit && hit.ip === ip && now - hit.at < 10 * 60e3) return;
   seenCache.set(who, { ip, at: now });
   try {
-    const key = userKey(who), rec = await getJson(key);
-    if (rec) await putJson(key, { ...rec, ...seenUpdate(rec, ip, new Date(now).toISOString()) });
+    const key = userKey(who);
+    await withAccountLock(key, async () => {
+      const rec = await getJson(key);
+      if (rec) await putJson(key, { ...rec, ...seenUpdate(rec, ip, new Date(now).toISOString()) });
+    });
   } catch (e) { seenCache.delete(who); console.warn('Could not record the visitor address:', e?.message || e); }
 }
 
@@ -234,7 +238,10 @@ async function findAccountAuditKeys(email) {
 
 async function deleteAccountStorageVersions(email, digest) {
   const auditKeys = await findAccountAuditKeys(email);
+  const passkeys = (await getJson(userKey(email)))?.passkeys || [];
   const targets = [
+    // Pointers go before the record that lists them, so a retried deletion can still find them.
+    ...passkeys.map(p => ({ prefix: passkeyIndexKey(p.id), exact: true })),
     { prefix: userKey(email), exact: true },
     { prefix: plannerKey(email), exact: true },
     // Lookup data from the removed Personal Intelligence feature may still exist for older accounts; keep purging it on deletion.
@@ -765,6 +772,33 @@ async function handleRecoveryCodes(req, res) {
   });
 }
 
+/* Both actions bump sessionVersion, which rejects every older token, then hand this device a fresh one. */
+async function handleSessionChange(req, res, changingPassword) {
+  const user = await userOf(req);
+  if (!user) return json(res, 401, { error: 'Please sign in again.' });
+  if (user.pwAdmin) return json(res, 403, { error: 'Sign in to your own account to do this.' });
+  if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+  let body; try { body = await readBody(req, 2048); } catch { return json(res, 400, { error: 'Invalid request.' }); }
+  const key = userKey(user.email);
+  return await withAccountLock(key, async () => {
+    const record = await getJson(key);
+    if (!record || (record.sessionVersion || 0) !== (user.sv || 0)) return json(res, 401, { error: 'Please sign in again.' });
+    const next = { ...record, sessionVersion: (record.sessionVersion || 0) + 1 };
+    if (changingPassword) {
+      if (!record.passwordHash) return json(res, 400, { error: 'This account signs in with Google. Change your password with Google.' });
+      if (tooMany('change:' + user.email)) return json(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
+      if (!await verifyPassword(body.currentPassword, record.passwordHash)) return json(res, 403, { error: 'Incorrect current password.' });
+      const problem = checkPassword(body.newPassword);
+      if (problem) return json(res, 400, { error: problem });
+      next.passwordHash = await hashPassword(body.newPassword);
+    }
+    await putJson(key, next);
+    accountAuthCache.delete(user.email);
+    await writeAdminAudit(user.email, changingPassword ? 'password_changed' : 'sessions_revoked', user.email, 'success');
+    return json(res, 200, { token: sign({ email: user.email, name: record.name || '', picture: user.picture || '', accountId: record.accountId, sv: next.sessionVersion, at: changingPassword ? Date.now() : user.at, exp: Date.now() + 30 * 864e5 }) });
+  });
+}
+
 async function handleRecover(req, res) {
   const origin = req.headers.origin;
   if (SITE && origin && origin !== SITE) return json(res, 403, { error: 'Use the Viora website.' });
@@ -780,7 +814,10 @@ async function handleRecover(req, res) {
     const record = await getJson(key);
     const left = record && record.status !== 'suspended' ? consumeRecoveryCode(record.recoveryHashes, body.code) : null;
     if (!left) { await writeAdminAudit(email, 'account_recovery', email, 'denied'); return json(res, 401, { error: 'That email and recovery code do not match.' }); }
-    await putJson(key, { ...record, recoveryHashes: left, passwordHash: await hashPassword(body.newPassword), sessionVersion: (record.sessionVersion || 0) + 1 });
+    // Recovery is for a lost or taken-over account, so passkeys added before it stop working too.
+    const { passkeys = [], ...kept } = record;
+    await putJson(key, { ...kept, recoveryHashes: left, passwordHash: await hashPassword(body.newPassword), sessionVersion: (record.sessionVersion || 0) + 1 });
+    await Promise.allSettled(passkeys.map(p => deleteObject(passkeyIndexKey(p.id))));
     accountAuthCache.delete(email);
     await writeAdminAudit(email, 'account_recovery', email, 'success');
     return json(res, 200, { ok: true, remaining: left.length });
@@ -820,7 +857,7 @@ async function handlePasswordAuth(req, res, mode) {
       };
       await putJson(key, rec);
       await writeAdminAudit(email, 'signup_password', email, 'success');
-      return json(res, 200, { token: sign({ email, name, picture: '', accountId: rec.accountId, exp: Date.now() + 30 * 864e5 }), email, name, picture: '' });
+      return json(res, 200, { token: sign({ email, name, picture: '', accountId: rec.accountId, at: Date.now(), exp: Date.now() + 30 * 864e5 }), email, name, picture: '' });
     }
     if (typeof password !== 'string' || !password || password.length > PASSWORD_MAX) return json(res, 400, { error: 'Enter your password.' });
     if (old && !old.passwordHash) { await verifyPassword(password, DUMMY_HASH); return json(res, 401, { error: 'This email uses Google sign-in. Choose Continue with Google.' }); }
@@ -828,10 +865,13 @@ async function handlePasswordAuth(req, res, mode) {
     if (!old || !ok) { await writeAdminAudit(email, 'login_password', email, 'denied'); return json(res, 401, { error: 'Incorrect email or password.' }); }
     if (old.status === 'suspended') { await writeAdminAudit(email, 'login_password', email, 'denied', { reason: 'suspended' }); return json(res, 403, { error: 'This account is currently unavailable. Contact Viora support for help.' }); }
     const accountId = old.accountId || crypto.randomUUID();
-    await putJson(key, { ...old, accountId, lastLoginAt: stamp, logins: (old.logins || 0) + 1 });
+    await withAccountLock(key, async () => {
+      const fresh = (await getJson(key)) || old;
+      await putJson(key, { ...fresh, accountId, lastLoginAt: stamp, logins: (fresh.logins || 0) + 1 });
+    });
     await writeAdminAudit(email, 'login_password', email, 'success');
     passwordAttempts.delete(email);
-    return json(res, 200, { token: sign({ email, name: old.name || '', picture: '', accountId, sv: old.sessionVersion || 0, exp: Date.now() + 30 * 864e5 }), email, name: old.name || '', picture: '' });
+    return json(res, 200, { token: sign({ email, name: old.name || '', picture: '', accountId, sv: old.sessionVersion || 0, at: Date.now(), exp: Date.now() + 30 * 864e5 }), email, name: old.name || '', picture: '' });
   } catch (e) {
     console.error('password auth failed:', e?.message || e);
     return json(res, 502, { error: 'Could not reach account storage. Please try again.' });
@@ -839,8 +879,12 @@ async function handlePasswordAuth(req, res, mode) {
 }
 
 const siteControl = createSiteControl({ b2Ready, getJson, putJson, listKeys, deleteObject, readBody, audit: writeAdminAudit, cors, json });
-/** Behind Render's proxy the last X-Forwarded-For entry is the address the proxy saw; used only to rate-limit anonymous feedback. */
+/** Behind Render's proxy the last X-Forwarded-For entry is the address the proxy saw; used only to rate-limit anonymous requests. */
 const proxiedIp = req => String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket?.remoteAddress || 'unknown';
+const handlePasskeys = createPasskeyService({
+  site: SITE, b2Ready, getJson, putJson, deleteObject, userKey, userOf, readBody, json, sign, tooMany,
+  audit: writeAdminAudit, limited: k => limited(k, 20), clientKey: proxiedIp, forgetAuthCache: email => accountAuthCache.delete(email)
+});
 
 async function handleAdmin(req, res, u) {
   const auth = await adminAuth(req);
@@ -1021,6 +1065,7 @@ async function handleAdmin(req, res, u) {
     if (email === actor && role !== 'admin') return json(res, 409, { error: 'You cannot remove your own administrator role.' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       const prior = record.role === 'admin' ? 'admin' : 'user';
@@ -1033,6 +1078,7 @@ async function handleAdmin(req, res, u) {
       await putJson(key, record);
       await writeAdminAudit(actor, 'user_role_changed', email, 'success', { from: prior, to: role });
       return json(res, 200, { ok: true, email, role });
+      });
     } catch (error) {
       await writeAdminAudit(actor, 'user_role_changed', email, 'failed', { to: role });
       return json(res, 503, { error: 'The role change could not be saved.' });
@@ -1048,6 +1094,7 @@ async function handleAdmin(req, res, u) {
     if (ADMIN_EMAILS.has(email)) return json(res, 409, { error: 'This administrator is managed by the server environment.' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       if (record.role === 'admin') return json(res, 409, { error: 'Remove administrator access before changing this account status.' });
@@ -1057,6 +1104,7 @@ async function handleAdmin(req, res, u) {
       accountAuthCache.delete(email);
       await writeAdminAudit(actor, 'user_status_changed', email, 'success', { from: prior, to: status });
       return json(res, 200, { ok: true, email, status });
+      });
     } catch {
       await writeAdminAudit(actor, 'user_status_changed', email, 'failed', { to: status });
       return json(res, 503, { error: 'The account status could not be saved.' });
@@ -1070,6 +1118,7 @@ async function handleAdmin(req, res, u) {
     if (days != null && (!Number.isInteger(days) || days < 1 || days > 3650)) return json(res, 400, { error: 'Days must be a whole number from 1 to 3650, or left empty for no end date.' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       const before = planOf(record);
@@ -1077,6 +1126,7 @@ async function handleAdmin(req, res, u) {
       await putJson(key, record);
       await writeAdminAudit(actor, on ? 'premium_granted' : 'premium_revoked', email, 'success', { was: before.premium, until: record.premium.until || null });
       return json(res, 200, { ok: true, email, ...planOf(record) });
+      });
     } catch {
       await writeAdminAudit(actor, 'premium_changed', email, 'failed', { to: on });
       return json(res, 503, { error: 'The premium change could not be saved.' });
@@ -1091,6 +1141,7 @@ async function handleAdmin(req, res, u) {
     if (!Number.isInteger(n) || Math.abs(n) > 1e6 || (hasSet && n < 0)) return json(res, 400, { error: 'Credits must be a whole number (set: 0 to 1,000,000; delta: within ±1,000,000).' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       const before = Number.isFinite(record.credits) ? record.credits : null;
@@ -1098,6 +1149,7 @@ async function handleAdmin(req, res, u) {
       await putJson(key, record);
       await writeAdminAudit(actor, 'credits_changed', email, 'success', { from: before, to: record.credits });
       return json(res, 200, { ok: true, email, ...planOf(record) });
+      });
     } catch {
       await writeAdminAudit(actor, 'credits_changed', email, 'failed', {});
       return json(res, 503, { error: 'The credit change could not be saved.' });
@@ -1195,6 +1247,7 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
       if (tombstone.deletionComplete !== true) return { authError: 'account_deletion_incomplete' };
       await clearCompletedDeletionForSignup(user.email);
     }
+    return await withAccountLock(key, async () => {
     const old = await getJson(key);
     // Website sign-in may discover account state only after Google has verified
     // ownership of this email. A new profile requires an explicit sign-up choice.
@@ -1206,6 +1259,14 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
     // Google has proved this person owns the email. A password set up earlier without proof of ownership is dropped, so nobody
     // can register someone else's address first and keep a way in.
     const { passwordHash: _dropped, ...oldKept } = old || {};
+    // The first time Google proves ownership of an unverified account, everything its creator could still use to get
+    // in goes too: recovery codes, passkeys and open sessions.
+    if (old?.emailVerified === false) {
+      delete oldKept.recoveryHashes;
+      delete oldKept.passkeys;
+      oldKept.sessionVersion = (old.sessionVersion || 0) + 1;
+      accountAuthCache.delete(normEmail(user.email));
+    }
     const rec = {
       ...(old ? oldKept : { createdAt: now, signedUpVia: mode === 'signup' ? 'signup' : 'signin', onboarded: false, answers: null }),
       accountId: old?.accountId || crypto.randomUUID(),
@@ -1217,6 +1278,7 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
     await putJson(key, rec);
     await writeAdminAudit(user.email, 'login', user.email, 'success');
     return rec;
+    });
   } catch (e) {
     console.error('B2 sign-in save failed:', e?.message || e);
     return requireSignupConsent ? { authError: 'storage_unavailable' } : null;
@@ -1425,11 +1487,16 @@ async function chat(req, res, user) {
      accounts with no balance are never limited. Short internal calls such as chat titles are free. */
   if (CREDITS_ENFORCED && b2Ready() && !ADMIN_EMAILS.has(user.email) && !(Number.isInteger(b.max_tokens) && b.max_tokens <= 64)) {
     try {
-      const key = userKey(user.email), record = await getJson(key);
-      if (record && record.role !== 'admin' && !premiumActive(record) && Number.isFinite(record.credits)) {
-        if (record.credits <= 0) return json(res, 402, { code: 'out_of_credits', error: 'You are out of credits. Ask the site owner for more, or upgrade to premium.' });
-        record.credits -= 1; await putJson(key, record);
-      }
+      const key = userKey(user.email);
+      const spent = await withAccountLock(key, async () => {
+        const record = await getJson(key);
+        if (record && record.role !== 'admin' && !premiumActive(record) && Number.isFinite(record.credits)) {
+          if (record.credits <= 0) return false;
+          record.credits -= 1; await putJson(key, record);
+        }
+        return true;
+      });
+      if (!spent) return json(res, 402, { code: 'out_of_credits', error: 'You are out of credits. Ask the site owner for more, or upgrade to premium.' });
     } catch { /* storage hiccup: never block a chat because the balance could not be read */ }
   }
   const dupStarted = inflightChats.get(dupKey);
@@ -2009,7 +2076,7 @@ http.createServer(async (req, res) => {
       const account = await recordSignIn(user, st.mode, { requireSignupConsent: !!st.site, termsAccepted: !!st.termsAccepted });
       if (account?.authError) return back(res, account.authError === 'account_not_found' ? { ...st, email: normEmail(user.email) } : st, { error: account.authError });
       if (account?.status === 'suspended') return back(res, st, { error: 'account_suspended' });
-      return back(res, st, { token: sign({ ...user, accountId: account.accountId, sv: account.sessionVersion || 0, exp: Date.now() + 30 * 864e5 }), ...user });
+      return back(res, st, { token: sign({ ...user, accountId: account.accountId, sv: account.sessionVersion || 0, at: Date.now(), exp: Date.now() + 30 * 864e5 }), ...user });
     }
 
     // A location the person chose to share (their browser asked first). Stored on their account so the administrator can see it; they can clear it.
@@ -2020,6 +2087,7 @@ http.createServer(async (req, res) => {
       if (!b2Ready()) return json(res, 503, { error: 'storage_off' });
       let body; try { body = await readBody(req, 1000); } catch { return json(res, 400, { error: 'Invalid location request.' }); }
       try {
+        return await withAccountLock(userKey(user.email), async () => {
         const key = userKey(user.email), rec = await getJson(key);
         if (!rec) return json(res, 404, { error: 'Account not found.' });
         if (body.clear === true) {
@@ -2034,6 +2102,7 @@ http.createServer(async (req, res) => {
         await putJson(key, { ...rec, location: { ...loc, at, ip }, ...seenUpdate(rec, ip, at) });
         await writeAdminAudit(user.email, 'location_shared', user.email, 'success');
         return json(res, 200, { ok: true });
+        });
       } catch (e) {
         console.error('location save failed:', e?.message || e);
         return json(res, 502, { error: 'Could not save your location. Please try again.' });
@@ -2056,17 +2125,22 @@ http.createServer(async (req, res) => {
       const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
       if (!name) return json(res, 400, { error: 'Enter a display name.' });
       try {
+        return await withAccountLock(userKey(user.email), async () => {
         const key = userKey(user.email), record = await getJson(key);
         if (!record || record.status === 'suspended') return json(res, 404, { error: 'Account not found.' });
         await putJson(key, { ...record, name, profileUpdatedAt: new Date().toISOString() });
         return json(res, 200, { ok: true, name });
+        });
       } catch {
         return json(res, 503, { error: 'Your profile could not be saved. Please try again.' });
       }
     }
 
     if (u.pathname === '/api/account/recovery-codes' && (req.method === 'GET' || req.method === 'POST')) return await handleRecoveryCodes(req, res);
+    if (u.pathname === '/api/account/password' && req.method === 'POST') return await handleSessionChange(req, res, true);
+    if (u.pathname === '/api/account/sessions/revoke-others' && req.method === 'POST') return await handleSessionChange(req, res, false);
     if (u.pathname === '/api/auth/recover' && req.method === 'POST') return await handleRecover(req, res);
+    if (await handlePasskeys(req, res, u)) return;
 
     if (u.pathname === '/api/account/delete' && req.method === 'POST') {
       const bearer = (req.headers.authorization || '').replace(/^Bearer /, '');
@@ -2081,6 +2155,7 @@ http.createServer(async (req, res) => {
       const digest = crypto.createHash('sha256').update(email).digest('hex');
       const tombstoneKey = `deleted/${digest}.json`;
       try {
+        return await withAccountLock(userKey(email), async () => {
         const existingTombstone = await getJson(tombstoneKey);
         const currentRecord = await getJson(userKey(email));
         if (existingTombstone?.accountId && session.accountId !== existingTombstone.accountId) return json(res, 401, { error: 'Please sign in with the current account session.' });
@@ -2096,6 +2171,7 @@ http.createServer(async (req, res) => {
         seenCache.delete(email);
         plannerWriteQueues.delete(email);
         return json(res, 200, { ok: true, deleted: true });
+        });
       } catch (error) {
         console.error('Account deletion did not finish:', error?.message || error);
         return json(res, 503, { error: 'Deletion could not finish because private storage is temporarily unavailable. Please retry the deletion from Settings.' });
@@ -2114,6 +2190,7 @@ http.createServer(async (req, res) => {
         catch { return json(res, 400, { error: 'Invalid profile request.' }); }
       }
       try {
+        return await withAccountLock(userKey(user.email), async () => {
         const key = userKey(user.email);
         if (req.method === 'POST') {
           const { answers, error } = cleanAnswers(body?.answers);
@@ -2126,6 +2203,7 @@ http.createServer(async (req, res) => {
         }
         const rec = await getJson(key);
         return json(res, 200, { questions: QUESTIONS, onboarded: !!rec?.onboarded, answers: rec?.answers || null });
+        });
       } catch (e) {
         console.error('profile failed:', e?.message || e);
         return json(res, 502, { error: 'Could not reach storage. Please try again.' });

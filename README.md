@@ -108,6 +108,17 @@ Audio is handled in memory for one request: it is never written to disk, never l
 **NVIDIA** (fallback) is *not* the same request format. The hosted `whisper-large-v3` is a Riva **gRPC** service: `grpc.nvcf.nvidia.com:443`, method `/nvidia.riva.asr.RivaSpeechRecognition/Recognize`, metadata `function-id` and `authorization: Bearer $NVIDIA_API_KEY`, a protobuf `RecognizeRequest`, and audio that must be mono 16-bit WAV, OPUS or FLAC. Browser recordings are webm or mp4, so the server converts them to mono 16 kHz FLAC with `ffmpeg` (stdin to stdout, nothing on disk). The protobuf and gRPC framing are written against `node:http2`, so the server still has no dependencies. Render's Node runtime does not include ffmpeg by default: without it the NVIDIA fallback reports itself unavailable and Groq alone is used.
 
 
+## Passkeys
+
+WebAuthn sign-in using `@simplewebauthn/server`, the server's only npm dependency, so the Render build command must run `npm install`.
+
+- The relying party ID and allowed origin come from `SITE_URL`. Passkeys are tied to that hostname: moving the website to another domain means everyone has to add them again.
+- Adding or removing a passkey needs the account password, or for Google accounts a sign-in from the last 10 minutes.
+- Routes: `GET/POST /api/account/passkeys`, `POST /api/account/passkeys/options|rename|remove`, `POST /api/auth/passkey/options|verify`.
+- Using a recovery code removes all passkeys. Changing the password and signing out other devices keep them.
+- Pending challenges are kept in memory, so this assumes one server instance.
+- Public keys are on the account record; `passkeys/<hash>.json` points from a credential to its account.
+
 ## Personal Intelligence (removed)
 
 The opt-in public-footprint discovery feature (`/api/intel/*`, its background job worker, and the signup opt-in) has been removed. Stored `intel/<sha256(email)>.json` and `.jobs.json` objects from older accounts are no longer read, but are still purged when the account is deleted.
