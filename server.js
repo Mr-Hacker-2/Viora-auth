@@ -765,6 +765,33 @@ async function handleRecoveryCodes(req, res) {
   });
 }
 
+/* Both actions bump sessionVersion, which rejects every older token, then hand this device a fresh one. */
+async function handleSessionChange(req, res, changingPassword) {
+  const user = await userOf(req);
+  if (!user) return json(res, 401, { error: 'Please sign in again.' });
+  if (user.pwAdmin) return json(res, 403, { error: 'Sign in to your own account to do this.' });
+  if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+  let body; try { body = await readBody(req, 2048); } catch { return json(res, 400, { error: 'Invalid request.' }); }
+  const key = userKey(user.email);
+  return await withAccountLock(key, async () => {
+    const record = await getJson(key);
+    if (!record || (record.sessionVersion || 0) !== (user.sv || 0)) return json(res, 401, { error: 'Please sign in again.' });
+    const next = { ...record, sessionVersion: (record.sessionVersion || 0) + 1 };
+    if (changingPassword) {
+      if (!record.passwordHash) return json(res, 400, { error: 'This account signs in with Google. Change your password with Google.' });
+      if (tooMany('change:' + user.email)) return json(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
+      if (!await verifyPassword(body.currentPassword, record.passwordHash)) return json(res, 403, { error: 'Incorrect current password.' });
+      const problem = checkPassword(body.newPassword);
+      if (problem) return json(res, 400, { error: problem });
+      next.passwordHash = await hashPassword(body.newPassword);
+    }
+    await putJson(key, next);
+    accountAuthCache.delete(user.email);
+    await writeAdminAudit(user.email, changingPassword ? 'password_changed' : 'sessions_revoked', user.email, 'success');
+    return json(res, 200, { token: sign({ email: user.email, name: record.name || '', picture: user.picture || '', accountId: record.accountId, sv: next.sessionVersion, exp: Date.now() + 30 * 864e5 }) });
+  });
+}
+
 async function handleRecover(req, res) {
   const origin = req.headers.origin;
   if (SITE && origin && origin !== SITE) return json(res, 403, { error: 'Use the Viora website.' });
@@ -2066,6 +2093,8 @@ http.createServer(async (req, res) => {
     }
 
     if (u.pathname === '/api/account/recovery-codes' && (req.method === 'GET' || req.method === 'POST')) return await handleRecoveryCodes(req, res);
+    if (u.pathname === '/api/account/password' && req.method === 'POST') return await handleSessionChange(req, res, true);
+    if (u.pathname === '/api/account/sessions/revoke-others' && req.method === 'POST') return await handleSessionChange(req, res, false);
     if (u.pathname === '/api/auth/recover' && req.method === 'POST') return await handleRecover(req, res);
 
     if (u.pathname === '/api/account/delete' && req.method === 'POST') {
