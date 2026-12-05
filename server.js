@@ -15,6 +15,7 @@ import { planThink, THINK_GUIDE, THINK_LIMITS, thinkTemperature, thinkReport, cr
 import { accountFlowDecision } from './auth-flow.js';
 import { clientIp, seenUpdate, cleanLocation, locationPrompt, adminLocation, NO_LOCATION_PROMPT } from './visitor.js';
 import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH } from './password.js';
+import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createSiteControl } from './site-control.js';
 import { createStorageAdmin } from './admin-storage.js';
@@ -112,10 +113,10 @@ const cors = () => ({ 'Access-Control-Allow-Origin': SITE || '*', 'Access-Contro
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', ...cors() }); res.end(JSON.stringify(obj)); };
 const readBody = (req, max = 2e6) => new Promise((ok, no) => { let n = 0, b = ''; req.on('data', (c) => { n += c.length; if (n > max) { no(new Error('too big')); req.destroy(); } else b += c; }); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch { no(new Error('bad json')); } }); req.on('error', no); });
 const accountAuthCache = new Map();
-async function accountAllowed(email, accountId = null) {
+async function accountAllowed(email, accountId = null, sv = 0) {
   if (!b2Ready()) return true;
   const key = normEmail(email), cached = accountAuthCache.get(key);
-  if (cached && cached.until > Date.now() && cached.accountId === accountId) return cached.allowed;
+  if (cached && cached.until > Date.now() && cached.accountId === accountId && cached.sv === sv) return cached.allowed;
   const digest = crypto.createHash('sha256').update(key).digest('hex');
   let deleted, record;
   try {
@@ -127,14 +128,14 @@ async function accountAllowed(email, accountId = null) {
     console.error('account status check skipped, storage unavailable:', e?.message || e);
     return true;
   }
-  const allowed = !deleted && record?.status !== 'suspended' && (!record?.accountId || accountId === record.accountId);
-  accountAuthCache.set(key, { allowed, accountId, until: Date.now() + 10000 });
+  const allowed = !deleted && record?.status !== 'suspended' && (!record?.accountId || accountId === record.accountId) && (record?.sessionVersion || 0) === sv;
+  accountAuthCache.set(key, { allowed, accountId, sv, until: Date.now() + 10000 });
   return allowed;
 }
 const userOf = async req => {
   const user = unsign((req.headers.authorization || '').replace(/^Bearer /, ''));
   if (!user || !user.email) return null;
-  return await accountAllowed(user.email, user.accountId || null) ? { ...user, email: normEmail(user.email) } : null;
+  return await accountAllowed(user.email, user.accountId || null, user.sv || 0) ? { ...user, email: normEmail(user.email) } : null;
 };
 
 /* The IP address each account last connected from, shown to the administrator (see the Terms and Privacy Policy).
@@ -726,8 +727,9 @@ async function handleAdminPasswordLogin(req, res) {
   // If this email also has a normal Viora account, the session must carry that account's id. Every admin request checks it
   // (accountAllowed), so a token without it is rejected with "Please sign in again" and the password appears not to work.
   let accountId = null;
-  try { accountId = (await getJson(userKey(email)))?.accountId || null; } catch { /* storage hiccup: fall back to an id-less token */ }
-  const token = sign({ email, name: 'Viora Administrator', pwAdmin: true, ...(accountId ? { accountId } : {}), exp: expiresAt });
+  let sv = 0;
+  try { const rec = await getJson(userKey(email)); accountId = rec?.accountId || null; sv = rec?.sessionVersion || 0; } catch { /* storage hiccup: fall back to an id-less token */ }
+  const token = sign({ email, name: 'Viora Administrator', pwAdmin: true, sv, ...(accountId ? { accountId } : {}), exp: expiresAt });
   await writeAdminAudit(email, 'admin_password_login', email, 'success');
   return json(res, 200, { ok: true, token, email, expiresAt });
 }
@@ -736,6 +738,54 @@ async function handleAdminPasswordLogin(req, res) {
    Passwords are stored only as salted scrypt hashes in the user's private record. Nothing returns or logs a password or hash,
    including the admin dashboard, which sees the email, name, sign-up method and dates. */
 const passwordAttempts = new Map();
+const tooMany = key => {
+  const now = Date.now(), recent = (passwordAttempts.get(key) || []).filter(at => now - at < 15 * 60e3);
+  if (recent.length >= 8) return true;
+  recent.push(now); passwordAttempts.set(key, recent); return false;
+};
+
+async function handleRecoveryCodes(req, res) {
+  const user = await userOf(req);
+  if (!user) return json(res, 401, { error: 'Please sign in again.' });
+  if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+  const key = userKey(user.email);
+  let body = {};
+  if (req.method === 'POST') { try { body = await readBody(req, 2048); } catch { return json(res, 400, { error: 'Invalid request.' }); } }
+  return await withAccountLock(key, async () => {
+    const record = await getJson(key);
+    if (!record) return json(res, 404, { error: 'Account not found.' });
+    if (req.method === 'GET') return json(res, 200, { remaining: record.recoveryHashes?.length || 0, available: !!record.passwordHash });
+    if (!record.passwordHash) return json(res, 400, { error: 'Recovery codes are for password accounts. Google accounts are recovered through Google.' });
+    if (tooMany('codes:' + user.email)) return json(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
+    if (!await verifyPassword(body.password, record.passwordHash)) return json(res, 403, { error: 'Incorrect password.' });
+    const { codes, hashes } = generateRecoveryCodes();
+    await putJson(key, { ...record, recoveryHashes: hashes });
+    await writeAdminAudit(user.email, 'recovery_codes_generated', user.email, 'success');
+    return json(res, 200, { codes, remaining: codes.length });
+  });
+}
+
+async function handleRecover(req, res) {
+  const origin = req.headers.origin;
+  if (SITE && origin && origin !== SITE) return json(res, 403, { error: 'Use the Viora website.' });
+  if (!b2Ready()) return json(res, 503, { error: 'Account storage is not available.' });
+  let body; try { body = await readBody(req, 4096); } catch { return json(res, 400, { error: 'Invalid request.' }); }
+  const email = normEmail(body.email);
+  if (!email || email.length > 254) return json(res, 400, { error: 'Enter a valid email address.' });
+  if (tooMany('recover:' + email)) return json(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
+  const problem = checkPassword(body.newPassword);
+  if (problem) return json(res, 400, { error: problem });
+  const key = userKey(email);
+  return await withAccountLock(key, async () => {
+    const record = await getJson(key);
+    const left = record && record.status !== 'suspended' ? consumeRecoveryCode(record.recoveryHashes, body.code) : null;
+    if (!left) { await writeAdminAudit(email, 'account_recovery', email, 'denied'); return json(res, 401, { error: 'That email and recovery code do not match.' }); }
+    await putJson(key, { ...record, recoveryHashes: left, passwordHash: await hashPassword(body.newPassword), sessionVersion: (record.sessionVersion || 0) + 1 });
+    accountAuthCache.delete(email);
+    await writeAdminAudit(email, 'account_recovery', email, 'success');
+    return json(res, 200, { ok: true, remaining: left.length });
+  });
+}
 async function handlePasswordAuth(req, res, mode) {
   const origin = req.headers.origin;
   if (SITE && origin && origin !== SITE) return json(res, 403, { error: 'Sign in from the Viora website.' });
@@ -781,7 +831,7 @@ async function handlePasswordAuth(req, res, mode) {
     await putJson(key, { ...old, accountId, lastLoginAt: stamp, logins: (old.logins || 0) + 1 });
     await writeAdminAudit(email, 'login_password', email, 'success');
     passwordAttempts.delete(email);
-    return json(res, 200, { token: sign({ email, name: old.name || '', picture: '', accountId, exp: Date.now() + 30 * 864e5 }), email, name: old.name || '', picture: '' });
+    return json(res, 200, { token: sign({ email, name: old.name || '', picture: '', accountId, sv: old.sessionVersion || 0, exp: Date.now() + 30 * 864e5 }), email, name: old.name || '', picture: '' });
   } catch (e) {
     console.error('password auth failed:', e?.message || e);
     return json(res, 502, { error: 'Could not reach account storage. Please try again.' });
@@ -1959,7 +2009,7 @@ http.createServer(async (req, res) => {
       const account = await recordSignIn(user, st.mode, { requireSignupConsent: !!st.site, termsAccepted: !!st.termsAccepted });
       if (account?.authError) return back(res, account.authError === 'account_not_found' ? { ...st, email: normEmail(user.email) } : st, { error: account.authError });
       if (account?.status === 'suspended') return back(res, st, { error: 'account_suspended' });
-      return back(res, st, { token: sign({ ...user, accountId: account.accountId, exp: Date.now() + 30 * 864e5 }), ...user });
+      return back(res, st, { token: sign({ ...user, accountId: account.accountId, sv: account.sessionVersion || 0, exp: Date.now() + 30 * 864e5 }), ...user });
     }
 
     // A location the person chose to share (their browser asked first). Stored on their account so the administrator can see it; they can clear it.
@@ -2015,6 +2065,9 @@ http.createServer(async (req, res) => {
       }
     }
 
+    if (u.pathname === '/api/account/recovery-codes' && (req.method === 'GET' || req.method === 'POST')) return await handleRecoveryCodes(req, res);
+    if (u.pathname === '/api/auth/recover' && req.method === 'POST') return await handleRecover(req, res);
+
     if (u.pathname === '/api/account/delete' && req.method === 'POST') {
       const bearer = (req.headers.authorization || '').replace(/^Bearer /, '');
       const session = unsign(bearer);
@@ -2031,6 +2084,7 @@ http.createServer(async (req, res) => {
         const existingTombstone = await getJson(tombstoneKey);
         const currentRecord = await getJson(userKey(email));
         if (existingTombstone?.accountId && session.accountId !== existingTombstone.accountId) return json(res, 401, { error: 'Please sign in with the current account session.' });
+        if (currentRecord && (currentRecord.sessionVersion || 0) !== (session.sv || 0)) return json(res, 401, { error: 'Please sign in again.' });
         if (currentRecord?.accountId && session.accountId !== currentRecord.accountId) return json(res, 401, { error: 'Please sign in with the current account session.' });
         // The hashed tombstone prevents any still-valid signed session from reopening a deleted account.
         // It contains no email, password, profile, or conversation content.
@@ -2083,7 +2137,7 @@ http.createServer(async (req, res) => {
       // The ?token= form is still accepted so older cached pages and the extension keep working.
       const bearer = (req.headers.authorization || '').replace(/^Bearer /, '');
       const o = unsign(bearer || u.searchParams.get('token'));
-      const valid = !!(o && o.email && await accountAllowed(o.email, o.accountId || null));
+      const valid = !!(o && o.email && await accountAllowed(o.email, o.accountId || null, o.sv || 0));
       if (valid) void recordSeen(o.email, clientIp(req));
       res.writeHead(valid ? 200 : 401, { 'Content-Type': 'application/json', ...cors() });
       return res.end(JSON.stringify(valid ? { email: o.email, name: o.name, picture: o.picture } : { error: 'invalid' }));
