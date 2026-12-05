@@ -98,7 +98,7 @@ function setResearchState(id, owner, step, detail) {
   for (const [key, value] of researchStates) if (value.expiresAt <= now) researchStates.delete(key);
   researchStates.set(id, { owner, step, detail: String(detail || '').slice(0, 180), expiresAt: now + 2 * 60e3 });
 }
-const limited = (k) => { const n = Date.now(), a = (hits.get(k) || []).filter((t) => n - t < 60e3); a.push(n); hits.set(k, a); return a.length > 40; };
+const limited = (k, max = 40) => { const n = Date.now(), a = (hits.get(k) || []).filter((t) => n - t < 60e3); a.push(n); hits.set(k, a); return a.length > max; };
 /* Voice transcription has its own budget so dictation never uses up the chat allowance (20 recordings a minute per account). */
 const voiceLimitText = '20 recordings per minute per account (in-memory)';
 const voiceHits = new Map();
@@ -796,7 +796,7 @@ async function handleAdmin(req, res, u) {
   const auth = await adminAuth(req);
   if (auth.code) return json(res, auth.code, { error: auth.error });
   const actor = auth.user.email;
-  if (limited('admin:' + actor)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+  if (limited('admin:' + actor, 120)) return /* one admin view makes several requests */ json(res, 429, { error: 'Slow down a little, then try again.' });
   const path = u.pathname;
   const labsHandled = await handleLabsAdmin(req, res, u, actor, { b2Ready, getJson, putJson, getObject, putObject, readBody, audit: writeAdminAudit, cors, json: (response, code, data) => { json(response, code, data); return true; } });
   if (labsHandled) return;
