@@ -6,8 +6,8 @@ import { createAuthenticator } from './software-authenticator.mjs';
 
 const installed = await import('@simplewebauthn/server').then(() => true, () => false);
 
-async function setup(fake) {
-  const server = await startServer({ fake });
+async function setup(fake, options = {}) {
+  const server = await startServer({ fake, ...options });
   const call = async (path, { body, token, method = body === undefined ? 'GET' : 'POST', origin } = {}) => {
     const r = await fetch(server.base + path, { method, headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(origin ? { Origin: origin } : {}), 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, data: await r.json().catch(() => null) };
@@ -122,6 +122,34 @@ test('Google claiming an unverified account drops its passkeys, recovery codes a
     const attempt = await post('/api/auth/passkey/verify', { flowId: flow.flowId, response: device.authenticate(flow.options, bucket.site) });
     assert.equal(attempt.token, undefined);
   } finally { bucket.stop(); }
+});
+
+test('a recovery code removes passkeys', async () => {
+  const s = await setup(true);
+  try {
+    const token = await s.signup('r@example.test'), device = createAuthenticator();
+    await s.add(token, device);
+    const { data } = await s.call('/api/account/recovery-codes', { token, body: { password: 'first password' } });
+    assert.equal((await s.call('/api/auth/recover', { body: { email: 'r@example.test', code: data.codes[0], newPassword: 'second password' } })).status, 200);
+    assert.equal((await s.login(device)).status, 401);
+    assert.ok(![...s.objects.keys()].some(k => k.startsWith('passkeys/')));
+  } finally { s.stop(); }
+});
+
+test('simultaneous account writes do not overwrite a passkey change', async () => {
+  const s = await setup(true, { readDelay: 100 });
+  try {
+    const token = await s.signup('w@example.test'), device = createAuthenticator();
+    await s.add(token, device, 'Old');
+    const results = await Promise.all([
+      s.call('/api/account/passkeys/rename', { token, body: { id: device.id, name: 'New' } }),
+      s.call('/api/account/profile', { token, body: { name: 'Someone' } })
+    ]);
+    assert.deepEqual(results.map(r => r.status), [200, 200]);
+    const record = JSON.parse(s.objects.get([...s.objects.keys()].find(k => k.startsWith('users/'))));
+    assert.equal(record.name, 'Someone');
+    assert.equal(record.passkeys[0].name, 'New');
+  } finally { s.stop(); }
 });
 
 // The checks that matter for security run only with the real library. CI must never skip them.

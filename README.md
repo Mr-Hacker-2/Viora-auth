@@ -115,7 +115,7 @@ WebAuthn sign-in using `@simplewebauthn/server`, the server's only npm dependenc
 - The relying party ID and allowed origin come from `SITE_URL`. Passkeys are tied to that hostname: moving the website to another domain means everyone has to add them again.
 - Adding or removing a passkey needs the account password, or for Google accounts a sign-in from the last 10 minutes.
 - Routes: `GET/POST /api/account/passkeys`, `POST /api/account/passkeys/options|rename|remove`, `POST /api/auth/passkey/options|verify`.
-- Changing the password, signing out other devices and using a recovery code do **not** remove passkeys. Remove unwanted ones in Settings.
+- Using a recovery code removes all passkeys. Changing the password and signing out other devices keep them.
 - Pending challenges are kept in memory, so this assumes one server instance.
 - Public keys are on the account record; `passkeys/<hash>.json` points from a credential to its account.
 

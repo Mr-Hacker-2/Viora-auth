@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const freePort = () => new Promise(r => { const p = http.createServer(); p.listen(0, '127.0.0.1', () => { const n = p.address().port; p.close(() => r(n)); }); });
 
-export async function startServer({ fake, site = 'http://localhost:5555', env = {} }) {
+export async function startServer({ fake, site = 'http://localhost:5555', env = {}, readDelay = 0 }) {
   const objects = new Map();
   const b2 = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -21,6 +21,7 @@ export async function startServer({ fake, site = 'http://localhost:5555', env = 
     const key = url.pathname.split('/').filter(Boolean).slice(1).map(decodeURIComponent).join('/');
     if (req.method === 'PUT') { const c = []; for await (const x of req) c.push(x); objects.set(key, Buffer.concat(c)); res.writeHead(200); return res.end(); }
     if (req.method === 'DELETE') { objects.delete(key); res.writeHead(204); return res.end(); }
+    if (req.method === 'GET' && key.startsWith('users/')) await new Promise(r => setTimeout(r, readDelay));
     if (req.method === 'GET' && objects.has(key)) { res.writeHead(200); return res.end(objects.get(key)); }
     res.writeHead(404); res.end();
   });

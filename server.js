@@ -814,7 +814,10 @@ async function handleRecover(req, res) {
     const record = await getJson(key);
     const left = record && record.status !== 'suspended' ? consumeRecoveryCode(record.recoveryHashes, body.code) : null;
     if (!left) { await writeAdminAudit(email, 'account_recovery', email, 'denied'); return json(res, 401, { error: 'That email and recovery code do not match.' }); }
-    await putJson(key, { ...record, recoveryHashes: left, passwordHash: await hashPassword(body.newPassword), sessionVersion: (record.sessionVersion || 0) + 1 });
+    // Recovery is for a lost or taken-over account, so passkeys added before it stop working too.
+    const { passkeys = [], ...kept } = record;
+    await putJson(key, { ...kept, recoveryHashes: left, passwordHash: await hashPassword(body.newPassword), sessionVersion: (record.sessionVersion || 0) + 1 });
+    await Promise.allSettled(passkeys.map(p => deleteObject(passkeyIndexKey(p.id))));
     accountAuthCache.delete(email);
     await writeAdminAudit(email, 'account_recovery', email, 'success');
     return json(res, 200, { ok: true, remaining: left.length });
@@ -1062,6 +1065,7 @@ async function handleAdmin(req, res, u) {
     if (email === actor && role !== 'admin') return json(res, 409, { error: 'You cannot remove your own administrator role.' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       const prior = record.role === 'admin' ? 'admin' : 'user';
@@ -1074,6 +1078,7 @@ async function handleAdmin(req, res, u) {
       await putJson(key, record);
       await writeAdminAudit(actor, 'user_role_changed', email, 'success', { from: prior, to: role });
       return json(res, 200, { ok: true, email, role });
+      });
     } catch (error) {
       await writeAdminAudit(actor, 'user_role_changed', email, 'failed', { to: role });
       return json(res, 503, { error: 'The role change could not be saved.' });
@@ -1089,6 +1094,7 @@ async function handleAdmin(req, res, u) {
     if (ADMIN_EMAILS.has(email)) return json(res, 409, { error: 'This administrator is managed by the server environment.' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       if (record.role === 'admin') return json(res, 409, { error: 'Remove administrator access before changing this account status.' });
@@ -1098,6 +1104,7 @@ async function handleAdmin(req, res, u) {
       accountAuthCache.delete(email);
       await writeAdminAudit(actor, 'user_status_changed', email, 'success', { from: prior, to: status });
       return json(res, 200, { ok: true, email, status });
+      });
     } catch {
       await writeAdminAudit(actor, 'user_status_changed', email, 'failed', { to: status });
       return json(res, 503, { error: 'The account status could not be saved.' });
@@ -1111,6 +1118,7 @@ async function handleAdmin(req, res, u) {
     if (days != null && (!Number.isInteger(days) || days < 1 || days > 3650)) return json(res, 400, { error: 'Days must be a whole number from 1 to 3650, or left empty for no end date.' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       const before = planOf(record);
@@ -1118,6 +1126,7 @@ async function handleAdmin(req, res, u) {
       await putJson(key, record);
       await writeAdminAudit(actor, on ? 'premium_granted' : 'premium_revoked', email, 'success', { was: before.premium, until: record.premium.until || null });
       return json(res, 200, { ok: true, email, ...planOf(record) });
+      });
     } catch {
       await writeAdminAudit(actor, 'premium_changed', email, 'failed', { to: on });
       return json(res, 503, { error: 'The premium change could not be saved.' });
@@ -1132,6 +1141,7 @@ async function handleAdmin(req, res, u) {
     if (!Number.isInteger(n) || Math.abs(n) > 1e6 || (hasSet && n < 0)) return json(res, 400, { error: 'Credits must be a whole number (set: 0 to 1,000,000; delta: within ±1,000,000).' });
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
     try {
+      return await withAccountLock(userKey(email), async () => {
       const key = userKey(email), record = await getJson(key);
       if (!record) return json(res, 404, { error: 'User account was not found.' });
       const before = Number.isFinite(record.credits) ? record.credits : null;
@@ -1139,6 +1149,7 @@ async function handleAdmin(req, res, u) {
       await putJson(key, record);
       await writeAdminAudit(actor, 'credits_changed', email, 'success', { from: before, to: record.credits });
       return json(res, 200, { ok: true, email, ...planOf(record) });
+      });
     } catch {
       await writeAdminAudit(actor, 'credits_changed', email, 'failed', {});
       return json(res, 503, { error: 'The credit change could not be saved.' });
@@ -1476,11 +1487,16 @@ async function chat(req, res, user) {
      accounts with no balance are never limited. Short internal calls such as chat titles are free. */
   if (CREDITS_ENFORCED && b2Ready() && !ADMIN_EMAILS.has(user.email) && !(Number.isInteger(b.max_tokens) && b.max_tokens <= 64)) {
     try {
-      const key = userKey(user.email), record = await getJson(key);
-      if (record && record.role !== 'admin' && !premiumActive(record) && Number.isFinite(record.credits)) {
-        if (record.credits <= 0) return json(res, 402, { code: 'out_of_credits', error: 'You are out of credits. Ask the site owner for more, or upgrade to premium.' });
-        record.credits -= 1; await putJson(key, record);
-      }
+      const key = userKey(user.email);
+      const spent = await withAccountLock(key, async () => {
+        const record = await getJson(key);
+        if (record && record.role !== 'admin' && !premiumActive(record) && Number.isFinite(record.credits)) {
+          if (record.credits <= 0) return false;
+          record.credits -= 1; await putJson(key, record);
+        }
+        return true;
+      });
+      if (!spent) return json(res, 402, { code: 'out_of_credits', error: 'You are out of credits. Ask the site owner for more, or upgrade to premium.' });
     } catch { /* storage hiccup: never block a chat because the balance could not be read */ }
   }
   const dupStarted = inflightChats.get(dupKey);
@@ -2071,6 +2087,7 @@ http.createServer(async (req, res) => {
       if (!b2Ready()) return json(res, 503, { error: 'storage_off' });
       let body; try { body = await readBody(req, 1000); } catch { return json(res, 400, { error: 'Invalid location request.' }); }
       try {
+        return await withAccountLock(userKey(user.email), async () => {
         const key = userKey(user.email), rec = await getJson(key);
         if (!rec) return json(res, 404, { error: 'Account not found.' });
         if (body.clear === true) {
@@ -2085,6 +2102,7 @@ http.createServer(async (req, res) => {
         await putJson(key, { ...rec, location: { ...loc, at, ip }, ...seenUpdate(rec, ip, at) });
         await writeAdminAudit(user.email, 'location_shared', user.email, 'success');
         return json(res, 200, { ok: true });
+        });
       } catch (e) {
         console.error('location save failed:', e?.message || e);
         return json(res, 502, { error: 'Could not save your location. Please try again.' });
@@ -2107,10 +2125,12 @@ http.createServer(async (req, res) => {
       const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
       if (!name) return json(res, 400, { error: 'Enter a display name.' });
       try {
+        return await withAccountLock(userKey(user.email), async () => {
         const key = userKey(user.email), record = await getJson(key);
         if (!record || record.status === 'suspended') return json(res, 404, { error: 'Account not found.' });
         await putJson(key, { ...record, name, profileUpdatedAt: new Date().toISOString() });
         return json(res, 200, { ok: true, name });
+        });
       } catch {
         return json(res, 503, { error: 'Your profile could not be saved. Please try again.' });
       }
@@ -2135,6 +2155,7 @@ http.createServer(async (req, res) => {
       const digest = crypto.createHash('sha256').update(email).digest('hex');
       const tombstoneKey = `deleted/${digest}.json`;
       try {
+        return await withAccountLock(userKey(email), async () => {
         const existingTombstone = await getJson(tombstoneKey);
         const currentRecord = await getJson(userKey(email));
         if (existingTombstone?.accountId && session.accountId !== existingTombstone.accountId) return json(res, 401, { error: 'Please sign in with the current account session.' });
@@ -2150,6 +2171,7 @@ http.createServer(async (req, res) => {
         seenCache.delete(email);
         plannerWriteQueues.delete(email);
         return json(res, 200, { ok: true, deleted: true });
+        });
       } catch (error) {
         console.error('Account deletion did not finish:', error?.message || error);
         return json(res, 503, { error: 'Deletion could not finish because private storage is temporarily unavailable. Please retry the deletion from Settings.' });
@@ -2168,6 +2190,7 @@ http.createServer(async (req, res) => {
         catch { return json(res, 400, { error: 'Invalid profile request.' }); }
       }
       try {
+        return await withAccountLock(userKey(user.email), async () => {
         const key = userKey(user.email);
         if (req.method === 'POST') {
           const { answers, error } = cleanAnswers(body?.answers);
@@ -2180,6 +2203,7 @@ http.createServer(async (req, res) => {
         }
         const rec = await getJson(key);
         return json(res, 200, { questions: QUESTIONS, onboarded: !!rec?.onboarded, answers: rec?.answers || null });
+        });
       } catch (e) {
         console.error('profile failed:', e?.message || e);
         return json(res, 502, { error: 'Could not reach storage. Please try again.' });
