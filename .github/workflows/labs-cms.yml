@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, feature/admin-labs-manager, feature/admin-dashboard-overhaul]
+    branches: [main, feature/admin-labs-manager, feature/admin-dashboard-overhaul, feature/passkeys]
 
 jobs:
   test:
@@ -14,9 +14,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
       - name: Check backend JavaScript syntax
         run: |
           node --check server.js
           node --check labs-cms.js
+          node --check passkeys.js
       - name: Run backend test suite
         run: npm test
