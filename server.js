@@ -19,6 +19,7 @@ import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './r
 import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createSiteControl } from './site-control.js';
+import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
 import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
@@ -2274,6 +2275,106 @@ async function chat(req, res, user) {
   }
 }
 
+/* ---------- Deep Research and Notebooks (see deep-research.js) ---------- */
+async function researchModel(messages, { json: wantJson = false, maxTokens = 2000, signal = null } = {}) {
+  const key = process.env.NVIDIA_SEARCH_KEY || process.env.NVIDIA_API_KEY;
+  if (!key) throw new ResearchError(503, 'not_configured', 'Deep Research is not configured on the server.');
+  let last = 'The AI provider is unavailable.';
+  for (const model of (ASSIST.search?.chain || ASSIST.flash.chain)) {
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 60000);
+    const forward = () => controller.abort();
+    if (signal?.aborted) controller.abort(); else signal?.addEventListener('abort', forward, { once: true });
+    try {
+      const response = await fetch(`${NV}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: maxTokens, ...(wantJson ? { response_format: { type: 'json_object' } } : {}), stream: false }), signal: controller.signal });
+      if (!response.ok) { last = `Provider returned HTTP ${response.status}.`; continue; }
+      const text = (await response.json()).choices?.[0]?.message?.content;
+      if (text) return String(text);
+    } catch (error) { if (signal?.aborted) throw signal.reason || error; last = 'The AI provider timed out.'; }
+    finally { clearTimeout(timeout); signal?.removeEventListener('abort', forward); }
+  }
+  throw new ResearchError(502, 'provider_failed', last);
+}
+const researchService = createResearchService({
+  store: { getJson, putJson, deleteObject, list: async prefix => { const keys = []; let token = ''; do { const page = await listKeys(prefix, token, 1000); keys.push(...(page.keys || [])); token = page.truncated ? page.nextToken || '' : ''; } while (token && keys.length < 5000); return keys; } },
+  search: (query, mode, signal) => searchWeb(query, mode, signal),
+  readPage: async (url, signal) => textOf(await safeFetch(url, 0, 12000, signal)),
+  llm: researchModel,
+  maxMs: Number(process.env.RESEARCH_MAX_MS) || undefined,
+  beforeStart: async ({ email, job }) => {
+    /* Credits are reserved only when the user starts an approved job; a failed or cancelled job gets them back (see onFinish). */
+    if (!b2Ready()) return null;
+    const config = await credits.getConfig();
+    if (!config.enabled) return null;
+    const exempt = await creditExempt({ email }, config);
+    try { return await credits.reserve(normEmail(email), { feature: 'deepResearch', cost: config.costs.deepResearch, requestId: 'research:' + job.id, exempt, detail: 'Deep Research' }); }
+    catch (error) { if (error instanceof CreditError) throw new ResearchError(error.status, error.code, error.message); throw error; }
+  },
+  onFinish: async ({ job, outcome }) => { if (outcome !== 'completed' && job.reservation?.charged) await credits.refund(normEmail(job.email || ''), job.reservation, 'Research did not finish, credits returned.').catch(() => {}); }
+});
+if (b2Ready()) researchService.recover().catch(() => {});
+async function handleDeepResearch(req, res, u) {
+  const user = await userOf(req);
+  if (!user) return json(res, 401, { error: 'Please sign in again.' });
+  if (limited('research:' + user.email, 120)) return json(res, 429, { error: 'Too many requests. Please wait a minute.' });
+  if (!b2Ready()) return json(res, 503, { error: 'Research storage is not configured.' });
+  const email = user.email, path = u.pathname, method = req.method;
+  const fail = error => {
+    if (error instanceof ResearchError) return json(res, error.status, { code: error.code, error: error.message });
+    console.error('[research] request failed:', error?.name || 'error');
+    return json(res, 500, { error: 'Research request failed. Try again.' });
+  };
+  const body = async (max = 2e5) => { try { return await readBody(req, max); } catch { throw new ResearchError(400, 'bad_request', 'Invalid or too large request.'); } };
+  try {
+    if (method === 'POST' && path === '/api/research/plan') {
+      if (limited('research-plan:' + email, 10)) return json(res, 429, { error: 'Too many plan requests. Please wait a minute.' });
+      return json(res, 200, await researchService.proposePlan(await body(30000)));
+    }
+    if (method === 'POST' && path === '/api/research/jobs') {
+      const input = await body(60000);
+      const job = await researchService.start(email, input, { requestId: input.requestId });
+      return json(res, 202, job);
+    }
+    if (method === 'GET' && path === '/api/research/jobs') return json(res, 200, { jobs: await researchService.listJobs(email) });
+    const m = path.match(/^\/api\/research\/jobs\/([a-f0-9-]{36})(?:\/(events|cancel|retry|sources))?$/i);
+    if (m) {
+      const id = m[1], action = m[2];
+      if (method === 'GET' && !action) return json(res, 200, await researchService.getJob(email, id));
+      if (method === 'POST' && action === 'cancel') return json(res, 200, await researchService.cancel(email, id));
+      if (method === 'POST' && action === 'retry') return json(res, 202, await researchService.resume(email, id));
+      if (method === 'POST' && action === 'sources') return json(res, 200, await researchService.editSources(email, id, await body(5000)));
+      if (method === 'GET' && action === 'events') {
+        const first = await researchService.getJob(email, id); // 404 for anyone but the owner
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...cors() });
+        const send = job => { if (!res.writableEnded) res.write('event: job\ndata: ' + JSON.stringify(job) + '\n\n'); };
+        send(first);
+        const done = job => ['completed', 'failed', 'cancelled', 'interrupted'].includes(job.status);
+        if (done(first)) return res.end();
+        const off = researchService.subscribe(email, id, job => { send(job); if (done(job)) { off(); res.end(); } });
+        const ping = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n'); }, 15000);
+        res.once('close', () => { clearInterval(ping); off(); });
+        return;
+      }
+    }
+    if (method === 'GET' && path === '/api/notebooks') return json(res, 200, { notebooks: await researchService.listNotebooks(email, u.searchParams.get('q') || '') });
+    const n = path.match(/^\/api\/notebooks\/([a-f0-9-]{36})(?:\/(continue|export|sources\/([A-Za-z0-9]+)))?$/i);
+    if (n) {
+      const id = n[1], sub = n[2];
+      if (method === 'GET' && !sub) return json(res, 200, await researchService.getNotebook(email, id));
+      if (method === 'PUT' && !sub) return json(res, 200, await researchService.updateNotebook(email, id, await body(5e5)));
+      if (method === 'DELETE' && !sub) return json(res, 200, await researchService.deleteNotebook(email, id));
+      if (method === 'POST' && sub === 'continue') return json(res, 200, await researchService.continuePrefill(email, id));
+      if (method === 'DELETE' && n[3]) return json(res, 200, await researchService.removeNotebookSource(email, id, n[3]));
+      if (method === 'GET' && sub === 'export') {
+        const nb = await researchService.getNotebook(email, id);
+        const name = encodeURIComponent(nb.title.replace(/[^\w .-]+/g, '').slice(0, 80) || 'report') + '.md';
+        res.writeHead(200, { ...cors(), 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': `attachment; filename*=UTF-8''${name}`, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+        return res.end(nb.content);
+      }
+    }
+    return json(res, 404, { error: 'Not found.' });
+  } catch (error) { return fail(error); }
+}
+
 http.createServer(async (req, res) => {
   const u = new URL(req.url, BASE);
   try {
@@ -2281,6 +2382,7 @@ http.createServer(async (req, res) => {
     if (await siteControl.handlePublic(req, res, u, { ip: proxiedIp(req) })) return;
     if (u.pathname.startsWith('/api/labs/')) return await handleLabsPublic(req, res, u, { b2Ready, getJson, getObject, cors, json });
     if (u.pathname.startsWith('/api/planner/')) return await handlePlanner(req, res, u);
+    if (u.pathname.startsWith('/api/research/') || u.pathname.startsWith('/api/notebooks')) return await handleDeepResearch(req, res, u);
     if (req.method === 'POST' && u.pathname === '/api/admin/login') return await handleAdminPasswordLogin(req, res);
     if (u.pathname.startsWith('/api/admin/')) return await handleAdmin(req, res, u);
     if (req.method === 'GET' && u.pathname === '/api/progress') {
