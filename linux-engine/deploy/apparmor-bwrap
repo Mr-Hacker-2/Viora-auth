@@ -1,0 +1,7 @@
+# Ubuntu 24.04 blocks unprivileged user namespaces by default. This profile lets bubblewrap, and only bubblewrap, create them.
+abi <abi/4.0>,
+include <tunables/global>
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}

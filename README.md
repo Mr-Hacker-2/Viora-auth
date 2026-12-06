@@ -33,7 +33,8 @@ The protected admin API exposes bucket metadata, paginated object inventory, and
 - `planner-files/`: Planner task attachments.
 - `intel/`: legacy data from the removed Personal Intelligence feature (no longer read; purged on account deletion).
 - `labs/`: Labs CMS tool/article JSON and uploaded media.
-- `users/`: account identity, profile, plan, and credit records (**protected**).
+- `users/`: account identity, profile and plan records (**protected**). The old `credits` field there is no longer read.
+- `credits/`: per-account credit balances, reset times and usage ledger, plus `credits/config.json` (**protected**).
 - `deleted/`: account-deletion tombstones (**protected**).
 - `admin/audit/`: administrator audit events (**protected**).
 
@@ -88,6 +89,54 @@ accurate. Web page content is treated as untrusted data, never as instructions. 
 to returned source URLs, and source passages are supplied to the model; however, the API does not
 independently verify every final claim against its cited page. The assistant must state when evidence is
 missing, conflicting, or snippet-only, and must not claim independent fact verification.
+
+## Credits (`credits.js`)
+
+Every AI request is priced and charged on the server. The browser only displays what `GET /api/credits` and the
+`X-Viora-Credits` response header say.
+
+**Balance.** Each account has an *allowance* (default 50, or a custom value set by an admin) that refills on a rolling
+window (default 5 hours), plus *bonus credits* granted by admins. Paid requests spend the allowance first, then bonus.
+Bonus credits never expire and are not touched by a window reset.
+
+**Rolling window.** The window starts with the first paid request after a full allowance: `resetAt = then + windowHours`,
+stored in `credits/<sha256(email)>.json`. When the clock passes `resetAt` the allowance refills on the next read or
+write. Refreshing, signing out or switching devices all read the same stored timestamp, so none of them move it.
+
+**Charging.** A request is charged once, before the model runs, with a cost computed from the stored config and the
+request's shape (assistant, Deep Research, Think mode, attachments). Internal calls inside one answer (classifier,
+research, review, Humanizer retries) are never charged again. If the response ends without a 2xx answer (provider
+failure, validation error, the user cancelling before anything arrived) the credits are refunded automatically. A
+streamed answer that already started is charged. Clients may send `creditRequestId`; a repeated id is refused with
+409 and never charged twice (a refunded id may be retried).
+
+**Atomicity.** B2 has no transactions or conditional writes, so every change to one account runs through a FIFO queue
+in the process (read → change → write → next). This prevents double spending and negative balances on a **single
+instance**. Running several Render instances at once would need a shared lock (e.g. Redis) first.
+
+| Feature (config key) | Default |
+|---|---|
+| Viora Flash / normal chat (`flash`) | 1 |
+| Pro Search (`search`) | 2 |
+| Code & Math (`math`) | 2 |
+| Humanizer (`humanize`) | 2 |
+| Deep Research add-on (`deepResearch`) | +3 |
+| Think mode add-on (`think`) | +1 |
+| Image/video/audio add-on (`attachments`) | +1 |
+| Voice input (`voiceInput`) | 1 per recording |
+| Voice replies (`voiceOutput`) | 1 per reply (`replyId`, up to 25 audio pieces) |
+| Planner assistant (`planner`) | 1 |
+| Background helpers, ≤64 tokens (`utility`) | 0 |
+
+Admins and premium accounts are unlimited by default (both switchable). Environment: `CREDITS_ENABLED` (default
+true; the admin config overrides it once saved), `CREDITS_DEFAULT_ALLOWANCE` (default 50), `CREDITS_FAIL_OPEN`
+(default true: if both storage accounts are unreachable, answers are allowed rather than blocked; set `false` to refuse).
+
+Routes: `GET /api/credits` (own status, read-only). Admin: `GET /api/admin/credits/users?q=&filter=&page=&pageSize=`,
+`GET /api/admin/credits/user?email=|id=`, `POST /api/admin/credits/adjust` (`grant` / `remove` / `allowance` / `reset`,
+optional `reason`), `GET|POST /api/admin/credits/config`, `GET /api/admin/credits/audit`. Every admin change is written
+to the per-account ledger (with actor and reason) and to a separate `admin/audit/<ts>_credits_<id>.json` record.
+`POST /api/admin/users/credits` still works for older pages (`set` → allowance, `delta` → grant/remove).
 
 ## Admin control center
 
@@ -180,7 +229,19 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 
 - `NVIDIA_VIDEO_KEY`: optional; falls back to `NVIDIA_API_KEY`. Never sent to the browser.
 - `NVIDIA_VIDEO_URL`, `NVIDIA_VIDEO_STATUS_URL`: optional endpoint overrides.
+- Credits: the cost is the "Viora Motion" feature in Admin → Credits (default 5), charged like other features; administrators and premium are exempt, and credits are returned if a video fails.
 - `MOTION_DISABLED`: set to `1` to switch the feature off.
-- `MOTION_DAILY_LIMIT` (6 per user), `MOTION_GLOBAL_DAILY_LIMIT` (200), `MOTION_MAX_CONCURRENT` (2), `MOTION_COOLDOWN_MS` (15000), `MOTION_TIMEOUT_MS` (720000), `MOTION_POLL_MS` (3000), `MOTION_MAX_IMAGE_BYTES` (4 MB), `MOTION_CREDIT_COST` (5), `MOTION_PROMPT_PER_MINUTE` (15).
+- `MOTION_DAILY_LIMIT` (6 per user), `MOTION_GLOBAL_DAILY_LIMIT` (200), `MOTION_MAX_CONCURRENT` (2), `MOTION_COOLDOWN_MS` (15000), `MOTION_TIMEOUT_MS` (720000), `MOTION_POLL_MS` (3000), `MOTION_MAX_IMAGE_BYTES` (4 MB), `MOTION_PROMPT_PER_MINUTE` (15).
 
 The hosted route could not be verified live while building this, so test one generation after setting the key.
+
+
+## Viora Linux Engine integration
+
+Viora can use a private Linux computer (see `linux-engine/README.md`) for tasks that need real execution. This server never exposes it to browsers: it signs requests to the engine and holds the credit ledger.
+
+* `linux-client.js` signs and sends engine requests. `linux-credits.js` is the allowance: **1,000 credits per 5-hour window** per account, opened by the first spend. Commands cost 5 + 1 per second (+5 with network), reading 1, writing 2. Administrators are not limited but are recorded.
+* `linux-agent.js` is the tool loop. When a message looks like it needs a computer, the engine is online and not suspended, the model is told about its tools, runs them, and reads the *real* results (exit code, stdout, stderr) before answering. Failures, timeouts and out-of-credit refusals are passed back verbatim and shown to the person as `viora_linux` events.
+* `GET /api/linux/usage` (signed-in user) and `GET|POST /api/admin/linux/*` (admin: status, history, usage, suspend, resume, restart, workspace reset; all audited). Deleting an account also deletes its Linux home.
+* Environment: `LINUX_ENGINE_URL`, `LINUX_ENGINE_SECRET` (both required to enable), `LINUX_CREDITS_PER_WINDOW`, `LINUX_WINDOW_HOURS`, `LINUX_MAX_STEPS`. Without them the feature is simply off.
+* The existing chat credits (`CREDITS_ENFORCED`, 1 per answer) are separate and unchanged.

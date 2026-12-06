@@ -154,7 +154,7 @@ const stripThinking = text => String(text || '').replace(/<think>[\s\S]*?<\/thin
 
 export function createMotionService({
   env = process.env, requestImpl = request, allowHttp = false, flash = null, isAdmin = () => false,
-  chargeCredits = async () => ({ ok: true, charged: 0 }), refundCredits = async () => {}, creditsEnforced = () => false, log = console
+  chargeCredits = async () => ({ ok: true, charged: 0 }), refundCredits = async () => {}, creditsEnforced = () => false, creditCostFor = null, log = console
 } = {}) {
   const cfg = () => ({
     disabled: /^(1|true|yes|on)$/i.test(String(env.MOTION_DISABLED || '')),
@@ -270,7 +270,7 @@ export function createMotionService({
       }
       if (error.code === 'timeout') error = new MotionError('timeout', `Generation took longer than ${Math.round(conf.timeoutMs / 60e3)} minutes and was stopped. Try a shorter clip at 480p.`, { status: 504 });
       job.status = job.cancelled ? 'cancelled' : 'failed'; job.stage = job.status; job.error = { code: error.code, message: error.message };
-      if (error.refund) { bump(job.owner, -1); void Promise.resolve(refundCredits(job.user, job.charged)).catch(() => {}); }
+      if (error.refund) { bump(job.owner, -1); void Promise.resolve(refundCredits(job.user, job.charge)).catch(() => {}); }
     } finally {
       job.image = null; job.finishedAt = Date.now(); job.updatedAt = job.finishedAt;
       if (job.status !== 'done') job.video = null;
@@ -303,11 +303,11 @@ export function createMotionService({
     if (usage.get(today() + '|*') >= conf.globalDailyLimit) throw new MotionError('global_limit', 'Viora Motion has reached its daily capacity. Please try again tomorrow.', { status: 429, refund: false });
     if (running().length >= conf.maxConcurrent) throw new MotionError('busy', 'Many people are generating videos right now. Try again in a minute.', { status: 503, refund: false });
     const charge = await chargeCredits(user, conf.creditCost);
-    if (!charge.ok) throw new MotionError('out_of_credits', `Not enough credits. Each video costs ${conf.creditCost}.`, { status: 402, refund: false });
+    if (!charge.ok) throw new MotionError('out_of_credits', charge.message || `Not enough credits. Each video costs ${charge.cost ?? conf.creditCost}.`, { status: 402, refund: false });
     lastSubmit.set(user.email, Date.now()); bump(user.email, 1);
     const now = Date.now();
     const job = { id: crypto.randomBytes(12).toString('hex'), owner: user.email, user, status: 'queued', stage: 'queued', createdAt: now, startedAt: now, updatedAt: now, finishedAt: 0,
-      timeoutMs: conf.timeoutMs, prompt, image, options, charged: charge.charged || 0, ctl: new AbortController(), cancelled: false, reqId: '', video: null, error: null };
+      timeoutMs: conf.timeoutMs, prompt, image, options, charged: charge.charged || 0, charge, ctl: new AbortController(), cancelled: false, reqId: '', video: null, error: null };
     jobs.set(job.id, job);
     void execute(job, conf);
     return job;
@@ -367,7 +367,7 @@ export function createMotionService({
         const available = !conf.disabled && !!conf.key;
         return send(200, { available, reason: conf.disabled ? 'disabled' : !conf.key ? 'not_configured' : '', model: MOTION_MODEL_NAME, modelId: MOTION_MODEL_ID, flash: !!flash,
           limits: { maxImageBytes: conf.maxImageBytes, promptMin: PROMPT_MIN, promptMax: PROMPT_MAX, seconds: DURATIONS, qualities: QUALITIES, aspects: ASPECTS, dailyLimit: isAdmin(user) ? null : conf.dailyLimit, usedToday: used(user.email),
-            remainingToday: isAdmin(user) ? null : Math.max(0, conf.dailyLimit - used(user.email)), creditCost: creditsEnforced() ? conf.creditCost : 0, timeoutMs: conf.timeoutMs },
+            remainingToday: isAdmin(user) ? null : Math.max(0, conf.dailyLimit - used(user.email)), creditCost: creditCostFor ? await creditCostFor(user) : creditsEnforced() ? conf.creditCost : 0, timeoutMs: conf.timeoutMs },
           activeJob: mine ? mine.id : null });
       }
       if (req.method === 'POST' && path === '/api/motion/generate') {

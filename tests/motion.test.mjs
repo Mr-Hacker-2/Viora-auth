@@ -228,7 +228,7 @@ test('credits are charged per video, refunded on failure, and a missing balance 
   const calls = []; let allow = true;
   const nv = await mockNvidia((e, _q, res) => reply(res, 500));
   const f = await front({ NVIDIA_VIDEO_URL: nv.base + '/x', MOTION_CREDIT_COST: '5' }, { creditsEnforced: () => true,
-    chargeCredits: async (u, cost) => { calls.push(['charge', u.email, cost]); return allow ? { ok: true, charged: cost } : { ok: false, charged: 0 }; }, refundCredits: async (u, n) => { calls.push(['refund', u.email, n]); } });
+    chargeCredits: async (u, cost) => { calls.push(['charge', u.email, cost]); return allow ? { ok: true, charged: cost } : { ok: false, charged: 0 }; }, refundCredits: async (u, c) => { calls.push(['refund', u.email, c.charged]); } });
   try {
     assert.equal((await f.call('/api/motion/status')).data.limits.creditCost, 5);
     const a = await f.call('/api/motion/generate', { method: 'POST', body: gen() }); await f.settle(a.data.id);
