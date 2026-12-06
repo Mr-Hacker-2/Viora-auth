@@ -43,6 +43,7 @@ export const FEATURE_CATALOG = [
   { id: 'voiceInput', label: 'Voice input (transcription)', group: 'Voice', default: 1, hint: 'One recording turned into text.' },
   { id: 'voiceOutput', label: 'Voice replies (speech)', group: 'Voice', default: 1, hint: 'One spoken reply, however many audio pieces it is split into (up to 25 pieces).' },
   { id: 'planner', label: 'Planner assistant', group: 'Labs', default: 1, hint: 'One @planner request handled by Viora Flash.' },
+  { id: 'motion', label: 'Viora Motion (image to video)', group: 'Labs', default: 5, hint: 'One generated video. Credits are returned if the video service fails or times out.' },
   { id: 'utility', label: 'Background helpers', group: 'Labs', default: 0, hint: 'Very short internal calls such as automatic chat titles (64 tokens or fewer).' }
 ];
 const FEATURE_IDS = new Set(FEATURE_CATALOG.map(f => f.id));

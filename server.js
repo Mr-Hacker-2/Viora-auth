@@ -18,6 +18,7 @@ import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH }
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
 import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
+import { createMotionService } from './motion.js';
 import { createSiteControl } from './site-control.js';
 import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
 import { createStorageAdmin } from './admin-storage.js';
@@ -2328,6 +2329,60 @@ async function chat(req, res, user) {
   }
 }
 
+/* ================= Viora Motion (NVIDIA image-to-video) + Viora Flash prompt help: see motion.js ================= */
+async function flashComplete(messages, { vision = false, maxTokens = 400, temperature = 0.7 } = {}) {
+  const key = process.env.NVIDIA_FLASH_KEY || process.env.NVIDIA_API_KEY;
+  if (!key) throw new Error('no key');
+  const chain = vision ? ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'meta/llama-3.2-90b-vision-instruct'] : ASSIST.flash.chain;
+  const live = chain.filter(modelUp);
+  for (const model of live.length ? live : chain.slice(0, 1)) {
+    try {
+      const r = await fetch(`${NV}/chat/completions`, {
+        method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens, stream: false, ...(vision ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
+        signal: AbortSignal.timeout(vision ? 40000 : 20000)
+      });
+      if (!r.ok) { modelFail(model, r.status); continue; }
+      const text = (await r.json())?.choices?.[0]?.message?.content;
+      if (typeof text === 'string' && text.trim()) { modelOk(model); return text; }
+      modelFail(model, 200);
+    } catch { modelFail(model, 0); }
+  }
+  throw new Error('Viora Flash unavailable');
+}
+/* Credits: Viora Motion is the "motion" feature of the credit system (credits.js), so its cost is editable in the admin like every other feature.
+   Administrators and premium accounts are exempt as the credit configuration says; credits are returned if the video fails. */
+async function chargeMotionCredits(user) {
+  if (!b2Ready()) return { ok: true, charged: 0 };
+  try {
+    const config = await credits.getConfig();
+    if (!config.enabled) return { ok: true, charged: 0 };
+    const exempt = await creditExempt(user, config);
+    const reservation = await credits.reserve(normEmail(user.email), { feature: 'motion', cost: config.costs.motion, requestId: '', exempt, detail: null });
+    return { ok: true, charged: reservation.charged ? reservation.cost : 0, reservation };
+  } catch (error) {
+    if (error instanceof CreditError) return { ok: false, charged: 0, cost: error.extra?.cost, message: error.message };
+    console.error('[credits] could not check credits for Viora Motion:', error?.message || error);
+    if (CREDITS_FAIL_OPEN) return { ok: true, charged: 0 };
+    return { ok: false, charged: 0, message: 'Your credits could not be checked right now, so nothing was charged. Please try again in a moment.' };
+  }
+}
+async function refundMotionCredits(user, charge) {
+  if (!charge?.reservation?.charged) return;
+  await credits.refund(normEmail(user.email), charge.reservation, 'Viora Motion video failed, credits returned.');
+}
+async function motionCreditCost(user) {
+  try {
+    if (!b2Ready()) return 0;
+    const config = await credits.getConfig();
+    if (!config.enabled || await creditExempt(user, config)) return 0;
+    return config.costs.motion || 0;
+  } catch { return 0; }
+}
+const motion = createMotionService({
+  flash: flashComplete, isAdmin: user => ADMIN_EMAILS.has(user.email), chargeCredits: chargeMotionCredits, refundCredits: refundMotionCredits, creditCostFor: motionCreditCost
+});
+
 /* ---------- Deep Research and Notebooks (see deep-research.js) ---------- */
 async function researchModel(messages, { json: wantJson = false, maxTokens = 2000, signal = null } = {}) {
   const key = process.env.NVIDIA_SEARCH_KEY || process.env.NVIDIA_API_KEY;
@@ -2504,6 +2559,11 @@ http.createServer(async (req, res) => {
         console.error('Speech request failed:', e?.name || 'error');
         return json(res, 500, { code: 'server_error', error: 'Speech failed. Try again.' });
       }
+    }
+    if (u.pathname.startsWith('/api/motion/')) {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in to use Viora Motion.' });
+      return await motion.handle(req, res, u, { user, cors });
     }
     if (u.pathname === '/api/chat' || u.pathname === '/api/read') {
       const user = await userOf(req);
