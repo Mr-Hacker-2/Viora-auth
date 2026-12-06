@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 export const RESEARCH_LIMITS = Object.freeze({
   maxQuestions: 8, resultsPerQuestion: 6, maxSources: 24, pagesPerRun: 18, maxManualUrls: 10,
   maxTopic: 600, maxInstructions: 4000, maxPlan: 8000, maxActivePerUser: 1, maxActiveGlobal: 6,
-  defaultMaxMs: 10 * 60 * 1000, hardMaxMs: 20 * 60 * 1000, maxNotebooks: 500, maxNotebookChars: 400000, startsPerHour: 6
+  defaultMaxMs: 10 * 60 * 1000, hardMaxMs: 20 * 60 * 1000, maxNotebooks: 500, maxBooks: 100, maxNotebookChars: 400000, startsPerHour: 6
 });
 
 /* Stage weights add up to 100. Percent complete is the weight of finished stages plus the finished share of the current one. */
@@ -29,7 +29,9 @@ const ID_RE = /^[a-f0-9-]{36}$/i;
 export const isResearchId = value => ID_RE.test(String(value || ''));
 export const ownerHash = email => sha(String(email || '').trim().toLowerCase());
 const jobKey = (owner, id) => `research/${owner}/jobs/${id}.json`;
-const notebookKey = (owner, id) => `research/${owner}/notebooks/${id}.json`;
+const bookKey = (owner, id) => `research/${owner}/books/${id}.json`;
+const docKey = (owner, id) => `research/${owner}/documents/${id}.json`;
+const COVERS = 6;
 
 export class ResearchError extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }
@@ -76,7 +78,7 @@ export function publicJob(job, now = Date.now()) {
     id: job.id, status: job.status, stage: job.stage, stageLabel: stage?.label || '', activity: job.activity || '',
     topic: job.topic, createdAt: job.createdAt, startedAt: job.startedAt || null, finishedAt: job.finishedAt || null,
     progress: { ...(job.progress || {}), ...progressOf(job, now) },
-    sources: (job.sources || []).map(publicSource), notebookId: job.notebookId || null,
+    sources: (job.sources || []).map(publicSource), documentId: job.documentId || null, bookId: job.bookId || null,
     error: job.error || '', warnings: (job.warnings || []).slice(-20), canRetry: ['failed', 'interrupted'].includes(job.status)
   };
 }
@@ -179,8 +181,9 @@ export function createResearchService({
       sourcePreferences: clean(input?.sourcePreferences, 1500), plan, questions: [], findings: [], conflicts: [], gaps: [],
       sources: manual.map((url, i) => ({ id: 'm' + (i + 1), url, manual: true, status: 'pending', analyzed: false, publisher: hostOf(url), title: url })),
       progress: { questionsTotal: 0, questionsSearched: 0, sourcesDiscovered: manual.length, sourcesAnalyzed: 0, sourcesFailed: 0, readTarget: 0, questionsCompleted: 0 },
-      warnings: [], error: '', notebookId: null, report: '', requestId: clean(requestId, 80), reservation: null
+      warnings: [], error: '', documentId: null, bookId: null, report: '', requestId: clean(requestId, 80), reservation: null
     };
+    if (input?.bookId) { if (!(await loadBook(owner, input.bookId))) throw new ResearchError(404, 'not_found', 'The chosen notebook was not found.'); job.bookId = input.bookId; }
     if (beforeStart) job.reservation = await beforeStart({ email, job }); // may throw (credits); nothing is stored then
     recent.push(now()); startLog.set(owner, recent);
     await saveJob(job);
@@ -302,8 +305,8 @@ export function createResearchService({
       check();
       /* 12. save to the user's Notebooks */
       await step('saving', 'Saving to Notebooks');
-      const notebook = await saveNotebook(job);
-      job.notebookId = notebook.id; job.status = 'completed'; job.stage = 'saving'; job.activity = 'Saved to Notebooks'; job.finishedAt = iso();
+      const doc = await saveDocument(job);
+      job.documentId = doc.id; job.status = 'completed'; job.stage = 'saving'; job.activity = 'Saved to Notebooks'; job.finishedAt = iso();
       await saveJob(job);
       if (onFinish) await onFinish({ job, outcome: 'completed' });
     } catch (error) {
@@ -429,78 +432,170 @@ export function createResearchService({
     return out.slice(0, 6);
   };
 
-  /* ---------- notebooks ---------- */
-  async function saveNotebook(job) {
-    const existing = job.notebookId ? await store.getJson(notebookKey(job.owner, job.notebookId)) : null;
-    const id = existing?.id || newId(), at = iso();
-    const notebook = {
-      id, owner: job.owner, title: titleFor(job), content: job.report, status: 'completed', jobId: job.id,
-      prompt: { topic: job.topic, instructions: job.instructions, structure: job.structure, sourcePreferences: job.sourcePreferences },
-      plan: job.plan, sources: job.sources.map(publicSource), createdAt: existing?.createdAt || at, updatedAt: at, userEdited: false
-    };
-    await store.putJson(notebookKey(job.owner, id), notebook);
-    return notebook;
+  /* ---------- notebooks (containers) and their documents ---------- */
+  const excerptOf = md => clean(String(md || '').replace(/^#.*$/gm, '').replace(/[#*_`>|\[\]()<]/g, ' ').replace(/\s+/g, ' '), 180);
+  const docSummary = d => ({ id: d.id, bookId: d.bookId, title: d.title, kind: d.jobId ? 'research' : 'note', status: d.status, pinned: !!d.pinned, createdAt: d.createdAt, updatedAt: d.updatedAt, lastOpenedAt: d.lastOpenedAt || null, topic: d.prompt?.topic || '', sourceCount: (d.sources || []).filter(s => s.analyzed && !s.removed).length, excerpt: excerptOf(d.content) });
+  const bookBase = (b, docs) => {
+    const mine = docs.filter(d => d.bookId === b.id).sort((x, y) => String(y.updatedAt).localeCompare(String(x.updatedAt)));
+    return { id: b.id, title: b.title, description: b.description || '', pinned: !!b.pinned, cover: b.cover ?? 0, system: b.system || '', createdAt: b.createdAt, updatedAt: b.updatedAt, lastOpenedAt: b.lastOpenedAt || null, documentCount: mine.length, preview: mine[0] ? excerptOf(mine[0].content) : '', lastEdited: [b.updatedAt, mine[0]?.updatedAt].filter(Boolean).sort().pop() };
+  };
+  async function loadBooks(owner) {
+    const keys = await store.list(`research/${owner}/books/`);
+    return (await Promise.all(keys.map(k => store.getJson(k).catch(() => null)))).filter(b => b && b.owner === owner);
   }
-  const titleFor = job => clean((job.report.match(/^#\s*Research Report:\s*(.+)$/im) || [])[1] || job.topic, 120).replace(/[.?!\s]+$/, '');
-  const notebookSummary = n => ({ id: n.id, title: n.title, status: n.status, createdAt: n.createdAt, updatedAt: n.updatedAt, topic: n.prompt?.topic || '', sourceCount: (n.sources || []).filter(s => s.analyzed && !s.removed).length, excerpt: clean(String(n.content || '').replace(/^#.*$/gm, '').replace(/[#*_`>|\[\]()<]/g, ' ').replace(/\s+/g, ' '), 180) });
-
-  async function loadNotebook(owner, id) {
+  async function loadDocs(owner) {
+    const keys = (await store.list(`research/${owner}/documents/`)).slice(0, L.maxNotebooks);
+    return (await Promise.all(keys.map(k => store.getJson(k).catch(() => null)))).filter(d => d && d.owner === owner);
+  }
+  async function loadBook(owner, id) {
     if (!isResearchId(id)) return null;
-    const n = await store.getJson(notebookKey(owner, id));
-    return n && n.owner === owner ? n : null;
+    const b = await store.getJson(bookKey(owner, id));
+    return b && b.owner === owner ? b : null;
+  }
+  async function loadDocument(owner, id) {
+    if (!isResearchId(id)) return null;
+    const d = await store.getJson(docKey(owner, id));
+    return d && d.owner === owner ? d : null;
+  }
+  async function makeBook(owner, { title, description = '', system = '', cover }) {
+    const at = iso(), id = newId();
+    const book = { id, owner, title: clean(title, 120), description: clean(description, 400), pinned: false, system, cover: Number.isInteger(cover) ? cover % COVERS : parseInt(id.slice(0, 2), 16) % COVERS, createdAt: at, updatedAt: at, lastOpenedAt: null };
+    await store.putJson(bookKey(owner, id), book);
+    return book;
+  }
+  /** The notebook Deep Research reports go to when none is chosen. Created on demand, one per user. */
+  async function defaultBook(owner) {
+    return serial('default-book:' + owner, async () => {
+      const found = (await loadBooks(owner)).find(b => b.system === 'research');
+      return found || makeBook(owner, { title: 'Research Reports', description: 'Reports written by Deep Research appear here automatically.', system: 'research', cover: 0 });
+    });
   }
   async function listNotebooks(email, query = '') {
     const owner = ownerHash(email), q = normSpace(query).slice(0, 100);
-    const keys = (await store.list(`research/${owner}/notebooks/`)).slice(0, L.maxNotebooks);
-    const all = (await Promise.all(keys.map(k => store.getJson(k).catch(() => null)))).filter(n => n && n.owner === owner);
-    const hits = q ? all.filter(n => normSpace(`${n.title} ${n.prompt?.topic} ${n.content}`).includes(q)) : all;
-    return hits.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))).map(notebookSummary);
+    const [books, docs] = await Promise.all([loadBooks(owner), loadDocs(owner)]);
+    const docMatches = q ? docs.filter(d => normSpace(`${d.title} ${d.prompt?.topic || ''} ${d.content}`).includes(q)) : [];
+    let list = books.map(b => bookBase(b, docs));
+    if (q) { const ids = new Set(docMatches.map(d => d.bookId)); list = list.filter(b => normSpace(`${b.title} ${b.description}`).includes(q) || ids.has(b.id)); }
+    list.sort((a, b) => (b.pinned - a.pinned) || String(b.lastEdited).localeCompare(String(a.lastEdited)));
+    const recent = [...docs].sort((a, b) => String(b.lastOpenedAt || b.updatedAt).localeCompare(String(a.lastOpenedAt || a.updatedAt))).slice(0, 6).map(d => ({ ...docSummary(d), bookTitle: books.find(b => b.id === d.bookId)?.title || '' }));
+    return { notebooks: list, recent: q ? [] : recent, documents: q ? docMatches.slice(0, 30).map(d => ({ ...docSummary(d), bookTitle: books.find(b => b.id === d.bookId)?.title || '' })) : [] };
   }
-  async function getNotebook(email, id) {
-    const n = await loadNotebook(ownerHash(email), id);
-    if (!n) throw new ResearchError(404, 'not_found', 'Notebook not found.');
-    const { owner, ...rest } = n; return rest;
+  async function createNotebook(email, input) {
+    const owner = ownerHash(email), title = clean(input?.title, 120);
+    if (!title) throw new ResearchError(400, 'title_required', 'Give the notebook a title.');
+    if ((await loadBooks(owner)).length >= L.maxBooks) throw new ResearchError(400, 'too_many', 'You have reached the notebook limit.');
+    const b = await makeBook(owner, { title, description: input?.description });
+    return bookBase(b, []);
+  }
+  async function getNotebook(email, id, query = '') {
+    const owner = ownerHash(email), b = await loadBook(owner, id);
+    if (!b) throw new ResearchError(404, 'not_found', 'Notebook not found.');
+    const docs = (await loadDocs(owner)).filter(d => d.bookId === id), q = normSpace(query).slice(0, 100);
+    const shown = (q ? docs.filter(d => normSpace(`${d.title} ${d.content}`).includes(q)) : docs).sort((x, y) => (!!y.pinned - !!x.pinned) || String(y.updatedAt).localeCompare(String(x.updatedAt)));
+    return { ...bookBase(b, docs), documents: shown.map(docSummary) };
   }
   async function updateNotebook(email, id, patch) {
     const owner = ownerHash(email);
-    return serial(notebookKey(owner, String(id)), async () => {
-      const n = await loadNotebook(owner, id);
-      if (!n) throw new ResearchError(404, 'not_found', 'Notebook not found.');
-      if (patch.expectedUpdatedAt && patch.expectedUpdatedAt !== n.updatedAt) throw new ResearchError(409, 'edit_conflict', 'This report changed in another window. Reload it before saving.');
-      if (patch.title !== undefined) { const t = clean(patch.title, 120); if (!t) throw new ResearchError(400, 'title_required', 'A title is required.'); n.title = t; }
-      if (patch.content !== undefined) {
-        const c = String(patch.content ?? '');
-        if (c.length > L.maxNotebookChars) throw new ResearchError(413, 'too_large', 'This report is too large to save.');
-        n.content = c; n.userEdited = true;
-      }
-      n.updatedAt = iso();
-      await store.putJson(notebookKey(owner, id), n);
-      return { id: n.id, title: n.title, updatedAt: n.updatedAt };
-    });
-  }
-  async function removeNotebookSource(email, id, sourceId) {
-    const owner = ownerHash(email);
-    return serial(notebookKey(owner, String(id)), async () => {
-      const n = await loadNotebook(owner, id);
-      if (!n) throw new ResearchError(404, 'not_found', 'Notebook not found.');
-      const s = (n.sources || []).find(x => x.id === String(sourceId));
-      if (!s) throw new ResearchError(404, 'not_found', 'Source not found.');
-      s.removed = true; n.updatedAt = iso();
-      await store.putJson(notebookKey(owner, id), n);
-      return { ok: true, note: 'The source is excluded from future research on this topic. Text already written in the report is unchanged; edit it manually if needed.' };
+    return serial(bookKey(owner, String(id)), async () => {
+      const b = await loadBook(owner, id);
+      if (!b) throw new ResearchError(404, 'not_found', 'Notebook not found.');
+      if (patch.title !== undefined) { const t = clean(patch.title, 120); if (!t) throw new ResearchError(400, 'title_required', 'A title is required.'); b.title = t; }
+      if (patch.description !== undefined) b.description = clean(patch.description, 400);
+      if (patch.pinned !== undefined) b.pinned = patch.pinned === true;
+      if (patch.touch === true) b.lastOpenedAt = iso(); else b.updatedAt = iso();
+      await store.putJson(bookKey(owner, id), b);
+      return { id: b.id, title: b.title, description: b.description, pinned: b.pinned, updatedAt: b.updatedAt };
     });
   }
   async function deleteNotebook(email, id) {
+    const owner = ownerHash(email), b = await loadBook(owner, id);
+    if (!b) throw new ResearchError(404, 'not_found', 'Notebook not found.');
+    const docs = (await loadDocs(owner)).filter(d => d.bookId === id);
+    for (const d of docs) await store.deleteObject(docKey(owner, d.id));
+    await store.deleteObject(bookKey(owner, id));
+    return { ok: true, deletedDocuments: docs.length };
+  }
+  async function createDocument(email, bookId, input) {
     const owner = ownerHash(email);
-    const n = await loadNotebook(owner, id);
-    if (!n) throw new ResearchError(404, 'not_found', 'Notebook not found.');
-    await store.deleteObject(notebookKey(owner, id));
+    if (!(await loadBook(owner, bookId))) throw new ResearchError(404, 'not_found', 'Notebook not found.');
+    if ((await loadDocs(owner)).length >= L.maxNotebooks) throw new ResearchError(400, 'too_many', 'You have reached the document limit.');
+    const title = clean(input?.title, 120) || 'Untitled document', at = iso(), id = newId();
+    const doc = { id, owner, bookId, title, content: `# ${title}\n\n`, status: 'draft', jobId: null, prompt: null, plan: '', sources: [], createdAt: at, updatedAt: at, lastOpenedAt: at, pinned: false, userEdited: false };
+    await store.putJson(docKey(owner, id), doc);
+    return docSummary(doc);
+  }
+  async function saveDocument(job) {
+    const existing = job.documentId ? await loadDocument(job.owner, job.documentId) : null;
+    let book = job.bookId ? await loadBook(job.owner, job.bookId) : null;
+    book ||= await defaultBook(job.owner);
+    const id = existing?.id || newId(), at = iso();
+    const doc = {
+      id, owner: job.owner, bookId: book.id, title: titleFor(job), content: job.report, status: 'completed', jobId: job.id,
+      prompt: { topic: job.topic, instructions: job.instructions, structure: job.structure, sourcePreferences: job.sourcePreferences },
+      plan: job.plan, sources: job.sources.map(publicSource), createdAt: existing?.createdAt || at, updatedAt: at, lastOpenedAt: null, pinned: !!existing?.pinned, userEdited: false
+    };
+    await store.putJson(docKey(job.owner, id), doc);
+    await serial(bookKey(job.owner, book.id), async () => { const b = await loadBook(job.owner, book.id); if (b) { b.updatedAt = at; await store.putJson(bookKey(job.owner, book.id), b); } });
+    job.bookId = book.id;
+    return doc;
+  }
+  const titleFor = job => clean((job.report.match(/^#\s*Research Report:\s*(.+)$/im) || [])[1] || job.topic, 120).replace(/[.?!\s]+$/, '');
+  async function getDocument(email, id) {
+    const owner = ownerHash(email);
+    return serial(docKey(owner, String(id)), async () => {
+      const d = await loadDocument(owner, id);
+      if (!d) throw new ResearchError(404, 'not_found', 'Document not found.');
+      d.lastOpenedAt = iso(); await store.putJson(docKey(owner, id), d); // opening is not an edit: updatedAt is unchanged
+      const book = await loadBook(owner, d.bookId);
+      const { owner: _o, ...rest } = d;
+      return { ...rest, bookTitle: book?.title || '' };
+    });
+  }
+  async function updateDocument(email, id, patch) {
+    const owner = ownerHash(email);
+    return serial(docKey(owner, String(id)), async () => {
+      const d = await loadDocument(owner, id);
+      if (!d) throw new ResearchError(404, 'not_found', 'Document not found.');
+      if (patch.expectedUpdatedAt && patch.expectedUpdatedAt !== d.updatedAt) throw new ResearchError(409, 'edit_conflict', 'This document changed in another window. Reload it before saving.');
+      if (patch.title !== undefined) { const t = clean(patch.title, 120); if (!t) throw new ResearchError(400, 'title_required', 'A title is required.'); d.title = t; }
+      if (patch.content !== undefined) {
+        const c = String(patch.content ?? '');
+        if (c.length > L.maxNotebookChars) throw new ResearchError(413, 'too_large', 'This document is too large to save.');
+        d.content = c; d.userEdited = true;
+      }
+      if (patch.pinned !== undefined) d.pinned = patch.pinned === true;
+      if (patch.bookId !== undefined && patch.bookId !== d.bookId) {
+        if (!(await loadBook(owner, patch.bookId))) throw new ResearchError(404, 'not_found', 'Notebook not found.');
+        d.bookId = patch.bookId;
+      }
+      d.updatedAt = iso();
+      await store.putJson(docKey(owner, id), d);
+      return { id: d.id, title: d.title, pinned: d.pinned, bookId: d.bookId, updatedAt: d.updatedAt };
+    });
+  }
+  async function deleteDocument(email, id) {
+    const owner = ownerHash(email), d = await loadDocument(owner, id);
+    if (!d) throw new ResearchError(404, 'not_found', 'Document not found.');
+    await store.deleteObject(docKey(owner, id));
     return { ok: true };
+  }
+  async function removeDocumentSource(email, id, sourceId) {
+    const owner = ownerHash(email);
+    return serial(docKey(owner, String(id)), async () => {
+      const d = await loadDocument(owner, id);
+      if (!d) throw new ResearchError(404, 'not_found', 'Document not found.');
+      const s = (d.sources || []).find(x => x.id === String(sourceId));
+      if (!s) throw new ResearchError(404, 'not_found', 'Source not found.');
+      s.removed = true; d.updatedAt = iso();
+      await store.putJson(docKey(owner, id), d);
+      return { ok: true, note: 'The source is excluded from future research on this topic. Text already written in the report is unchanged; edit it manually if needed.' };
+    });
   }
   /** Everything needed to open the prompt editor again for a saved topic. The saved report is never modified. */
   async function continuePrefill(email, id) {
-    const n = await getNotebook(email, id);
-    return { topic: n.prompt?.topic || n.title, instructions: `Continue the earlier research "${n.title}". Cover what changed since it was written, resolve open questions and conflicts, and add missing perspectives.\n\n${n.prompt?.instructions || ''}`.slice(0, L.maxInstructions), structure: n.prompt?.structure || '', sourcePreferences: n.prompt?.sourcePreferences || '', previousNotebookId: n.id, excludedUrls: (n.sources || []).filter(s => s.removed).map(s => s.url) };
+    const n = await getDocument(email, id);
+    if (!n.prompt) throw new ResearchError(400, 'not_research', 'Only research reports can be continued.');
+    return { bookId: n.bookId, topic: n.prompt?.topic || n.title, instructions: `Continue the earlier research "${n.title}". Cover what changed since it was written, resolve open questions and conflicts, and add missing perspectives.\n\n${n.prompt?.instructions || ''}`.slice(0, L.maxInstructions), structure: n.prompt?.structure || '', sourcePreferences: n.prompt?.sourcePreferences || '', previousDocumentId: n.id, excludedUrls: (n.sources || []).filter(s => s.removed).map(s => s.url) };
   }
 
   /* ---------- jobs: read / sources / events ---------- */
@@ -546,5 +641,5 @@ export function createResearchService({
     return () => { set.delete(fn); if (!set.size) listeners.delete(id); };
   }
 
-  return { proposePlan, start, resume, cancel, recover, getJob, listJobs, editSources, subscribe, listNotebooks, getNotebook, updateNotebook, deleteNotebook, removeNotebookSource, continuePrefill, _running: running, _loadJob: loadJob };
+  return { proposePlan, start, resume, cancel, recover, getJob, listJobs, editSources, subscribe, listNotebooks, createNotebook, getNotebook, updateNotebook, deleteNotebook, createDocument, getDocument, updateDocument, deleteDocument, removeDocumentSource, continuePrefill, defaultBook, _running: running, _loadJob: loadJob };
 }

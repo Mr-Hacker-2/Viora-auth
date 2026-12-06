@@ -2355,20 +2355,29 @@ async function handleDeepResearch(req, res, u) {
         return;
       }
     }
-    if (method === 'GET' && path === '/api/notebooks') return json(res, 200, { notebooks: await researchService.listNotebooks(email, u.searchParams.get('q') || '') });
-    const n = path.match(/^\/api\/notebooks\/([a-f0-9-]{36})(?:\/(continue|export|sources\/([A-Za-z0-9]+)))?$/i);
+    if (path === '/api/notebooks' && method === 'GET') return json(res, 200, await researchService.listNotebooks(email, u.searchParams.get('q') || ''));
+    if (path === '/api/notebooks' && method === 'POST') return json(res, 201, await researchService.createNotebook(email, await body(10000)));
+    const n = path.match(/^\/api\/notebooks\/([a-f0-9-]{36})(?:\/(documents))?$/i);
     if (n) {
-      const id = n[1], sub = n[2];
-      if (method === 'GET' && !sub) return json(res, 200, await researchService.getNotebook(email, id));
-      if (method === 'PUT' && !sub) return json(res, 200, await researchService.updateNotebook(email, id, await body(5e5)));
-      if (method === 'DELETE' && !sub) return json(res, 200, await researchService.deleteNotebook(email, id));
+      const id = n[1];
+      if (n[2] === 'documents' && method === 'POST') return json(res, 201, await researchService.createDocument(email, id, await body(10000)));
+      if (!n[2] && method === 'GET') return json(res, 200, await researchService.getNotebook(email, id, u.searchParams.get('q') || ''));
+      if (!n[2] && method === 'PUT') return json(res, 200, await researchService.updateNotebook(email, id, await body(10000)));
+      if (!n[2] && method === 'DELETE') return json(res, 200, await researchService.deleteNotebook(email, id));
+    }
+    const d = path.match(/^\/api\/documents\/([a-f0-9-]{36})(?:\/(continue|export|sources\/([A-Za-z0-9]+)))?$/i);
+    if (d) {
+      const id = d[1], sub = d[2];
+      if (method === 'GET' && !sub) return json(res, 200, await researchService.getDocument(email, id));
+      if (method === 'PUT' && !sub) return json(res, 200, await researchService.updateDocument(email, id, await body(5e5)));
+      if (method === 'DELETE' && !sub) return json(res, 200, await researchService.deleteDocument(email, id));
       if (method === 'POST' && sub === 'continue') return json(res, 200, await researchService.continuePrefill(email, id));
-      if (method === 'DELETE' && n[3]) return json(res, 200, await researchService.removeNotebookSource(email, id, n[3]));
+      if (method === 'DELETE' && d[3]) return json(res, 200, await researchService.removeDocumentSource(email, id, d[3]));
       if (method === 'GET' && sub === 'export') {
-        const nb = await researchService.getNotebook(email, id);
-        const name = encodeURIComponent(nb.title.replace(/[^\w .-]+/g, '').slice(0, 80) || 'report') + '.md';
+        const doc = await researchService.getDocument(email, id);
+        const name = encodeURIComponent(doc.title.replace(/[^\w .-]+/g, '').slice(0, 80) || 'document') + '.md';
         res.writeHead(200, { ...cors(), 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': `attachment; filename*=UTF-8''${name}`, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
-        return res.end(nb.content);
+        return res.end(doc.content);
       }
     }
     return json(res, 404, { error: 'Not found.' });
@@ -2382,7 +2391,7 @@ http.createServer(async (req, res) => {
     if (await siteControl.handlePublic(req, res, u, { ip: proxiedIp(req) })) return;
     if (u.pathname.startsWith('/api/labs/')) return await handleLabsPublic(req, res, u, { b2Ready, getJson, getObject, cors, json });
     if (u.pathname.startsWith('/api/planner/')) return await handlePlanner(req, res, u);
-    if (u.pathname.startsWith('/api/research/') || u.pathname.startsWith('/api/notebooks')) return await handleDeepResearch(req, res, u);
+    if (u.pathname.startsWith('/api/research/') || u.pathname.startsWith('/api/notebooks') || u.pathname.startsWith('/api/documents/')) return await handleDeepResearch(req, res, u);
     if (req.method === 'POST' && u.pathname === '/api/admin/login') return await handleAdminPasswordLogin(req, res);
     if (u.pathname.startsWith('/api/admin/')) return await handleAdmin(req, res, u);
     if (req.method === 'GET' && u.pathname === '/api/progress') {
