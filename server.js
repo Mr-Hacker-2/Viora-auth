@@ -1598,11 +1598,62 @@ async function safeFetch(url, hop = 0, timeoutMs = 10000, requestSignal = null) 
   if (!/text\/(html|plain)|xml/.test(r.headers.get('content-type') || '')) throw new Error('That is not a text or HTML page.');
   return (await r.text()).slice(0, 1.5e6);
 }
+const TEXT_TAGS = new Set(['p','h1','h2','h3','h4','h5','h6','li','td','th','article','section','aside','header','footer','nav','div']);
+const BLOCK_TAGS = new Set(['div','main','article','section','aside','header','footer','nav','p','ol','ul','li','table','thead','tbody','tr','td','th','figcaption','figure','blockquote','pre','hr']);
+
+function stripHtml(html) {
+  // Remove scripts, styles, noscript, svg, template, head
+  let clean = html.replace(/<(script|style|noscript|svg|template|head)[\s\S]*?<\/\1>/gi, ' ');
+  // Remove HTML tags but keep block structure
+  clean = clean.replace(/<[^>]+>/g, ' ');
+  // Replace certain inline tags with spaces
+  clean = clean.replace(/<br\s*\/?>/gi, '\n');
+  clean = clean.replace(/<[^>]+>/g, ' ');
+  // Unescape entities
+  clean = clean.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+  // Collapse multiple spaces/newlines
+  clean = clean.replace(/\s+/g, ' ').trim();
+  return clean;
+}
+
+function extractMainText(html) {
+  // Very simple main-content extraction:
+  // 1. Look for <main> element first
+  // 2. If not found, look for the largest <div> by character count (rough heuristic)
+  // 3. Strip all tags, keep block-level text
+  let text = stripHtml(html);
+
+  // Try to find <main> content
+  const mainMatch = html.match(/<main[^>]*>([\s\S]*?)<\/main>/i);
+  if (mainMatch) {
+    text = stripHtml(mainMatch[1]);
+  } else {
+    // Fallback: find the largest div (rough proxy for main content)
+    const divMatches = html.match(/<div[^>]*>([\s\S]*?)<\/div>/gi) || [];
+    if (divMatches.length > 0) {
+      let bestDiv = '';
+      let bestLen = 0;
+      for (const div of divMatches) {
+        // Extract just the inner text of this div
+        const inner = stripHtml(div);
+        if (inner.length > bestLen) {
+          bestLen = inner.length;
+          bestDiv = inner;
+        }
+      }
+      if (bestDiv) text = bestDiv;
+    }
+  }
+
+  return text;
+}
+
 const textOf = (html) => {
   const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
-  const body = html.replace(/<(script|style|noscript|svg|template|head)[\s\S]*?<\/\1>/gi, ' ').replace(/<\/(p|div|li|h\d|tr|br|section|article)>|<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim();
-  return { title: title.replace(/\s+/g, ' ').trim().slice(0, 200), text: body.slice(0, 24000) };
+  const main = extractMainText(html);
+  // Use main content if it's substantial, otherwise fall back to full body
+  const bodyText = main.length > 200 ? main : stripHtml(html);
+  return { title: title.replace(/\s+/g, ' ').trim().slice(0, 200), text: bodyText.slice(0, 50000) };
 };
 
 
@@ -2074,7 +2125,7 @@ async function chat(req, res, user) {
         /* A model that answers 200 but writes nothing (or only hidden reasoning) is a failure, not a reply: look at the
            first part of the stream before committing, and move on to the next model if there is no answer text. */
         const peek = await peekForContent(attempt.body, { timeoutMs: videoRequested || audioRequested || visionRequested || thinkBoost ? 60000 : 30000 });
-        if (!peek.ok) { sawEmptyAnswer = true; console.warn(`AI model ${model} produced no answer (${peek.reason})`); continue; }
+        if (!peek.ok) { sawEmptyAnswer = true; console.warn(`AI model ${model} produced no answer (${peek.reason})`); modelFail(model, attempt.status || 0); continue; }
         bodyIter = replayStream(peek);
         r = attempt;
         selectedModel = model;
@@ -2082,10 +2133,12 @@ async function chat(req, res, user) {
         break;
       }
       lastProviderStatus = attempt.status;
+      modelFail(model, attempt.status);
       const detail = (await attempt.text().catch(() => '')).slice(0, 500).replace(/[\r\n]+/g, ' ');
       console.warn(`AI model ${model} returned HTTP ${attempt.status}${detail ? ': ' + detail : ''}`);
     } catch (e) {
       console.warn(`AI model ${model} failed: ${e?.name || 'Error'}${e?.message ? ' — ' + e.message : ''}`);
+      modelFail(model, 0);
     }
   }
   if (clientGone) return;
