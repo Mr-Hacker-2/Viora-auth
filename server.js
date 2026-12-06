@@ -18,6 +18,7 @@ import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH }
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
 import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
+import { createMotionService } from './motion.js';
 import { createSiteControl } from './site-control.js';
 import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
@@ -1979,6 +1980,52 @@ async function chat(req, res, user) {
   }
 }
 
+/* ================= Viora Motion (NVIDIA image-to-video) + Viora Flash prompt help: see motion.js ================= */
+async function flashComplete(messages, { vision = false, maxTokens = 400, temperature = 0.7 } = {}) {
+  const key = process.env.NVIDIA_FLASH_KEY || process.env.NVIDIA_API_KEY;
+  if (!key) throw new Error('no key');
+  const chain = vision ? ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'meta/llama-3.2-90b-vision-instruct'] : ASSIST.flash.chain;
+  const live = chain.filter(modelUp);
+  for (const model of live.length ? live : chain.slice(0, 1)) {
+    try {
+      const r = await fetch(`${NV}/chat/completions`, {
+        method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens, stream: false, ...(vision ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
+        signal: AbortSignal.timeout(vision ? 40000 : 20000)
+      });
+      if (!r.ok) { modelFail(model, r.status); continue; }
+      const text = (await r.json())?.choices?.[0]?.message?.content;
+      if (typeof text === 'string' && text.trim()) { modelOk(model); return text; }
+      modelFail(model, 200);
+    } catch { modelFail(model, 0); }
+  }
+  throw new Error('Viora Flash unavailable');
+}
+/* Credits (only when CREDITS_ENFORCED is on): same rule as chat. Premium accounts, administrators and accounts without a balance are never charged. */
+async function chargeMotionCredits(user, cost) {
+  if (!CREDITS_ENFORCED || !b2Ready() || ADMIN_EMAILS.has(user.email) || !(cost > 0)) return { ok: true, charged: 0 };
+  try {
+    const key = userKey(user.email);
+    return await withAccountLock(key, async () => {
+      const record = await getJson(key);
+      if (record && record.role !== 'admin' && !premiumActive(record) && Number.isFinite(record.credits)) {
+        if (record.credits < cost) return { ok: false, charged: 0 };
+        record.credits -= cost; await putJson(key, record);
+        return { ok: true, charged: cost };
+      }
+      return { ok: true, charged: 0 };
+    });
+  } catch { return { ok: true, charged: 0 }; } // storage hiccup: never block on a balance that could not be read
+}
+async function refundMotionCredits(user, amount) {
+  if (!(amount > 0)) return;
+  const key = userKey(user.email);
+  await withAccountLock(key, async () => { const record = await getJson(key); if (record && Number.isFinite(record.credits)) { record.credits += amount; await putJson(key, record); } });
+}
+const motion = createMotionService({
+  flash: flashComplete, isAdmin: user => ADMIN_EMAILS.has(user.email), chargeCredits: chargeMotionCredits, refundCredits: refundMotionCredits, creditsEnforced: () => CREDITS_ENFORCED
+});
+
 http.createServer(async (req, res) => {
   const u = new URL(req.url, BASE);
   try {
@@ -2022,6 +2069,11 @@ http.createServer(async (req, res) => {
         console.error('Speech request failed:', e?.name || 'error');
         return json(res, 500, { code: 'server_error', error: 'Speech failed. Try again.' });
       }
+    }
+    if (u.pathname.startsWith('/api/motion/')) {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in to use Viora Motion.' });
+      return await motion.handle(req, res, u, { user, cors });
     }
     if (u.pathname === '/api/chat' || u.pathname === '/api/read') {
       const user = await userOf(req);

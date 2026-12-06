@@ -173,3 +173,14 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 - A save fails with an error if neither account stored it.
 - Data created before failover existed is only on the primary. Copy it once from Admin → Storage & Backups → "Copy existing data to the secondary". This copies only missing files and never overwrites or deletes.
 - Switch off with `B2_FAILOVER_ENABLED=false`.
+
+## Viora Motion (image to video)
+
+`POST /api/motion/generate` starts an image-to-video job on NVIDIA Cosmos3 Nano (`POST https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano`, `model_mode: image2video`). Other routes: `GET /api/motion/status`, `POST /api/motion/prompt` (Viora Flash prompt helper: improve, expand, ideas, tips), `GET /api/motion/jobs/:id`, `GET /api/motion/jobs/:id/video`, `DELETE /api/motion/jobs/:id`. All require a signed-in user. Jobs, videos and usage counters live in memory and reset on restart.
+
+- `NVIDIA_VIDEO_KEY`: optional; falls back to `NVIDIA_API_KEY`. Never sent to the browser.
+- `NVIDIA_VIDEO_URL`, `NVIDIA_VIDEO_STATUS_URL`: optional endpoint overrides.
+- `MOTION_DISABLED`: set to `1` to switch the feature off.
+- `MOTION_DAILY_LIMIT` (6 per user), `MOTION_GLOBAL_DAILY_LIMIT` (200), `MOTION_MAX_CONCURRENT` (2), `MOTION_COOLDOWN_MS` (15000), `MOTION_TIMEOUT_MS` (720000), `MOTION_POLL_MS` (3000), `MOTION_MAX_IMAGE_BYTES` (4 MB), `MOTION_CREDIT_COST` (5), `MOTION_PROMPT_PER_MINUTE` (15).
+
+The hosted route could not be verified live while building this, so test one generation after setting the key.

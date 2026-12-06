@@ -4,6 +4,10 @@ const TOOLS_KEY = 'labs/tools.json';
 const ARTICLES_KEY = 'labs/articles.json';
 const ASSISTANTS = new Set(['human', 'search', 'math']);
 const FIXED = { humanizer: 'human', 'pro-search': 'search', code: 'math', math: 'math' };
+/* Tools that open their own page instead of a chat assistant. The page cannot be remapped from Labs Management. */
+const FIXED_HREF = { motion: '/labs/motion' };
+const HREF_PATTERN = /^\/labs\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MOTION_TOOL = { id:'motion',name:'Viora Motion',short:'Bring a still image to life: describe the motion and generate a short AI video.',description:'Viora Motion turns a PNG, JPG or WEBP image into a short video with NVIDIA’s Cosmos3 Nano model. Describe how the scene should move, let Viora Flash sharpen your prompt, then preview and download the result.',category:'Video',icon:'▶',imageId:'',featured:true,active:true,order:5,assistant:'',documentationUrl:'',href:'/labs/motion' };
 const IMAGE_TYPES = {
   'image/png': { ext: 'png', valid: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) },
   'image/jpeg': { ext: 'jpg', valid: b => b.length >= 3 && b[0] === 255 && b[1] === 216 && b[2] === 255 },
@@ -17,7 +21,8 @@ export const defaultLabsTools = () => [
   { id:'humanizer',name:'Humanizer',short:'Polish your writing so it reads naturally, while keeping your meaning and your voice.',description:'Humanizer refines stiff, repetitive or awkward writing into clear, natural prose, without changing what you meant to say.',category:'Writing',icon:'✎',imageId:'',featured:true,active:true,order:1,assistant:'human',documentationUrl:'' },
   { id:'pro-search',name:'Pro Search',short:'Research complex questions across live web sources, with citations you can check.',description:'Pro Search investigates a question across the live web and answers with citations, so you can see where every claim came from.',category:'Research',icon:'⌕',imageId:'',featured:true,active:true,order:2,assistant:'search',documentationUrl:'' },
   { id:'code',name:'Code',short:'Write, debug, explain and improve code in many programming languages.',description:'Code is your programming partner: describe what you need, paste what is broken, and get working, explained solutions.',category:'Development',icon:'</>',imageId:'',featured:false,active:true,order:3,assistant:'math',documentationUrl:'' },
-  { id:'math',name:'Math',short:'Solve problems step by step and understand the reasoning behind every answer.',description:'Math works through problems with you, showing each step so you understand the method, not just the answer.',category:'Education',icon:'∑',imageId:'',featured:false,active:true,order:4,assistant:'math',documentationUrl:'' }
+  { id:'math',name:'Math',short:'Solve problems step by step and understand the reasoning behind every answer.',description:'Math works through problems with you, showing each step so you understand the method, not just the answer.',category:'Education',icon:'∑',imageId:'',featured:false,active:true,order:4,assistant:'math',documentationUrl:'' },
+  { ...MOTION_TOOL }
 ];
 
 function cleanTool(raw, index) {
@@ -26,6 +31,11 @@ function cleanTool(raw, index) {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) || !name || !short) throw new Error('Every tool needs a valid ID, name, and short description.');
   const fixed = FIXED[id], assistant = fixed || (ASSISTANTS.has(raw.assistant) ? raw.assistant : '');
   if (fixed && raw.assistant && raw.assistant !== fixed) throw new Error('The existing assistant connection for ' + name + ' cannot be changed.');
+  const fixedHref = FIXED_HREF[id], requestedHref = text(raw.href, 120);
+  if (requestedHref && !HREF_PATTERN.test(requestedHref)) throw new Error('A tool page link must look like /labs/your-page.');
+  if (fixedHref && requestedHref && requestedHref !== fixedHref) throw new Error('The page for ' + name + ' cannot be changed.');
+  const href = fixedHref || requestedHref;
+  if (href && assistant) throw new Error(name + ' can open an assistant or a page, not both.');
   const imageId = text(raw.imageId, 64);
   if (imageId && !/^[a-f0-9-]{36}\.(?:png|jpg|webp|gif)$/.test(imageId)) throw new Error('A tool image reference is invalid.');
   let documentationUrl = '';
@@ -36,7 +46,7 @@ function cleanTool(raw, index) {
   const order = Number(raw.order ?? index + 1);
   if (!Number.isInteger(order) || order < 0 || order > 10000) throw new Error('Tool order must be a whole number from 0 to 10000.');
   return { id, name, short, description: text(raw.description, 3000), category: text(raw.category || 'General', 60) || 'General',
-    icon: text(raw.icon || '✦', 16), imageId, featured: raw.featured === true, active: raw.active !== false, order, assistant, documentationUrl };
+    icon: text(raw.icon || '✦', 16), imageId, featured: raw.featured === true, active: raw.active !== false, order, assistant, documentationUrl, href };
 }
 function cleanBlock(raw) {
   if (!raw || typeof raw !== 'object') throw new Error('An article block is invalid.');
@@ -84,7 +94,12 @@ function cleanArticle(raw, existing = null) {
 const isLive = a => a.status === 'published' && (!a.publishedAt || Date.parse(a.publishedAt) <= Date.now());
 async function readTools(deps) {
   const stored = await deps.getJson(TOOLS_KEY);
-  return Array.isArray(stored?.tools) ? stored.tools : defaultLabsTools();
+  if (!Array.isArray(stored?.tools)) return defaultLabsTools();
+  /* Viora Motion is added once to lists saved before it existed. After the next save the list carries motionSeeded, so deleting it from Labs Management sticks. */
+  if (stored.motionSeeded !== true && !stored.tools.some(t => t.id === MOTION_TOOL.id)) {
+    return [...stored.tools, { ...MOTION_TOOL, order: Math.max(0, ...stored.tools.map(t => Number(t.order) || 0)) + 1 }];
+  }
+  return stored.tools;
 }
 async function readArticles(deps) {
   const stored = await deps.getJson(ARTICLES_KEY);
@@ -137,7 +152,7 @@ export async function handleLabsAdmin(req, res, u, actor, deps) {
     try {
       const tools = body.tools.map(cleanTool);
       if (new Set(tools.map(t => t.id)).size !== tools.length) return deps.json(res, 400, { error: 'Every Labs tool must have a unique URL slug.' });
-      await deps.putJson(TOOLS_KEY, { tools, updatedAt: new Date().toISOString(), updatedBy: actor });
+      await deps.putJson(TOOLS_KEY, { tools, motionSeeded: true, updatedAt: new Date().toISOString(), updatedBy: actor });
       await deps.audit(actor, 'labs_tools_published', 'labs/tools', 'success', { count: tools.length });
       return deps.json(res, 200, { ok: true, tools });
     } catch (error) { return deps.json(res, 400, { error: error.message || 'Labs tools could not be saved.' }); }
