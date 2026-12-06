@@ -1,0 +1,9 @@
+{
+  "name": "viora-linux-engine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private execution service for Viora's own Linux computer. Deployed on its own host, never on Render.",
+  "type": "module",
+  "scripts": { "start": "node src/server.js" },
+  "engines": { "node": ">=18" }
+}

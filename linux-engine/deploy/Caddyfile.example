@@ -1,0 +1,5 @@
+# TLS terminator in front of the engine. The engine listens on 127.0.0.1 only; this is the one public door.
+# Replace the name with a (free) domain or subdomain you control that points at this server. Caddy gets and renews the certificate itself.
+engine.example.com {
+  reverse_proxy 127.0.0.1:8787
+}
