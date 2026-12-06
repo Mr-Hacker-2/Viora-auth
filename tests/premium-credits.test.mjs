@@ -42,11 +42,11 @@ async function start(extra = {}) {
 }
 const chatBody = { assistant: 'flash', messages: [{ role: 'user', content: 'hello there' }] };
 
-test('admins grant and revoke premium and manage credits; everything is validated, audited and admin-only', { timeout: 40000 }, async () => {
+test('admins grant and revoke premium and manage credits through the legacy route; everything is validated, audited and admin-only', { timeout: 40000 }, async () => {
   const s = await start(); try {
     const user = await s.signup('walker@example.test'), boss = await s.signup('boss@example.test');
     const row = async () => (await s.call('/api/admin/users', { token: boss })).data.users.find(u => u.email === 'walker@example.test');
-    assert.deepEqual([(await row()).premium, (await row()).credits], [false, null], 'new accounts are not premium and have no credit limit');
+    assert.equal((await row()).premium, false, 'new accounts are not premium');
 
     // permissions
     for (const [path, body] of [['/api/admin/users/premium', { email: 'walker@example.test', premium: true }], ['/api/admin/users/credits', { email: 'walker@example.test', set: 5 }]]) {
@@ -76,47 +76,11 @@ test('admins grant and revoke premium and manage credits; everything is validate
     assert.equal((await s.call('/api/admin/users/credits', { method: 'POST', token: boss, body: { email: 'walker@example.test', set: 10 } })).data.credits, 10);
     assert.equal((await s.call('/api/admin/users/credits', { method: 'POST', token: boss, body: { email: 'walker@example.test', delta: -3 } })).data.credits, 7);
     assert.equal((await s.call('/api/admin/users/credits', { method: 'POST', token: boss, body: { email: 'walker@example.test', delta: -100 } })).data.credits, 0, 'never below zero');
-    assert.equal((await row()).credits, 0);
+    assert.equal((await s.call('/api/admin/credits/user?email=walker@example.test', { token: boss })).data.credits.remaining, 0, 'the legacy route writes to the new credit system');
 
     // audit trail, and no secrets in the list
     const all = [...s.b2.objects.values()].map(b => b.toString()).join('\n');
-    for (const a of ['premium_granted', 'premium_revoked', 'credits_changed']) assert.ok(all.includes(a), a + ' is audited');
+    for (const a of ['premium_granted', 'premium_revoked', 'credits_allowance', 'credits_remove']) assert.ok(all.includes(a), a + ' is audited');
     assert.doesNotMatch((await s.call('/api/admin/users', { token: boss })).text, /passwordHash|scrypt/);
-  } finally { s.stop(); }
-});
-
-test('credits are only enforced when CREDITS_ENFORCED is on, and premium, admins and unlimited accounts are never blocked', { timeout: 60000 }, async () => {
-  const s = await start({ CREDITS_ENFORCED: '1' }); try {
-    const user = await s.signup('walker@example.test'), boss = await s.signup('boss@example.test'), vip = await s.signup('vip@example.test');
-    const set = (email, body, path = 'credits') => s.call('/api/admin/users/' + path, { method: 'POST', token: boss, body: { email, ...body } });
-    const credits = async email => (await s.call('/api/admin/users', { token: boss })).data.users.find(u => u.email === email).credits;
-
-    // no balance = unlimited: chat is never refused with 402
-    assert.notEqual((await s.call('/api/chat', { method: 'POST', token: user, body: chatBody })).status, 402);
-    // zero balance = refused with a clear message, before any model is called
-    await set('walker@example.test', { set: 0 });
-    const out = await s.call('/api/chat', { method: 'POST', token: user, body: chatBody });
-    assert.equal(out.status, 402); assert.equal(out.data.code, 'out_of_credits'); assert.match(out.data.error, /credits/i);
-    // internal title calls are free
-    assert.notEqual((await s.call('/api/chat', { method: 'POST', token: user, body: { ...chatBody, max_tokens: 48 } })).status, 402);
-    // a balance spends one per answer
-    await set('walker@example.test', { set: 3 });
-    await s.call('/api/chat', { method: 'POST', token: user, body: { ...chatBody, messages: [{ role: 'user', content: 'first distinct question' }] } });
-    assert.equal(await credits('walker@example.test'), 2);
-    // premium ignores the balance
-    await set('vip@example.test', { set: 0 }); await set('vip@example.test', { premium: true }, 'premium');
-    assert.notEqual((await s.call('/api/chat', { method: 'POST', token: vip, body: chatBody })).status, 402);
-    assert.equal(await credits('vip@example.test'), 0, 'premium accounts are not charged');
-    // administrators are never limited
-    assert.notEqual((await s.call('/api/chat', { method: 'POST', token: boss, body: chatBody })).status, 402);
-  } finally { s.stop(); }
-});
-
-test('with CREDITS_ENFORCED off (the default) a zero balance does not block chat', { timeout: 40000 }, async () => {
-  const s = await start(); try {
-    const user = await s.signup('walker@example.test'), boss = await s.signup('boss@example.test');
-    await s.call('/api/admin/users/credits', { method: 'POST', token: boss, body: { email: 'walker@example.test', set: 0 } });
-    assert.notEqual((await s.call('/api/chat', { method: 'POST', token: user, body: chatBody })).status, 402);
-    assert.equal((await s.call('/api/account/plan', { token: user })).data.enforced, false);
   } finally { s.stop(); }
 });

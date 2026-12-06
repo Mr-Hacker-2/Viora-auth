@@ -7,6 +7,7 @@ export const STORAGE_CATEGORIES = Object.freeze([
   { id: 'labs', label: 'Labs CMS', prefix: 'labs/', purpose: 'Labs tool definitions, article content, and uploaded media', deletable: true },
   { id: 'accounts', label: 'User accounts', prefix: 'users/', purpose: 'Authentication identity, profile, plan, and credit records', deletable: false, protectedReason: 'Account and authentication records are protected.' },
   { id: 'deleted', label: 'Deletion tombstones', prefix: 'deleted/', purpose: 'Account-deletion records that prevent stale sessions from returning', deletable: false, protectedReason: 'Deletion tombstones are required for account security.' },
+  { id: 'credits', label: 'Credit balances and ledger', prefix: 'credits/', purpose: 'Per-account credit balances, reset times, usage ledger and the credit cost configuration', deletable: false, protectedReason: 'Credit balances and their ledger are the billing record and are protected.' },
   { id: 'audit', label: 'Admin audit records', prefix: 'admin/audit/', purpose: 'Administrator activity and destructive-operation audit trail', deletable: false, protectedReason: 'Audit records are retained for accountability.' }
 ]);
 

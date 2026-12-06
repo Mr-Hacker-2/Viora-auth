@@ -22,6 +22,7 @@ import { createSiteControl } from './site-control.js';
 import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
+import { createCreditService, CreditError, FEATURE_CATALOG, creditKey, chatCost as creditsChatCost } from './credits.js';
 import { createEngineClient, linuxUserHash } from './linux-client.js';
 import { createLinuxCredits } from './linux-credits.js';
 import { likelyNeedsLinux, runAgent, SYSTEM_PROMPT as LINUX_SYSTEM_PROMPT } from './linux-agent.js';
@@ -31,10 +32,9 @@ const BASE = process.env.BASE_URL || 'https://viora-auth.onrender.com';
 const ALLOWED_EXT = (process.env.ALLOWED_EXT || 'kkcljeingbbpgbilahlaganmmgggbkik').split(',');
 const SITE = (process.env.SITE_URL || "").replace(/\/$/, "");
 const ADMIN_EMAILS = new Set(String(process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
-const CREDITS_ENFORCED = /^(1|true|yes|on)$/i.test(String(process.env.CREDITS_ENFORCED || ''));
-/** Premium is a stored flag with an optional end date. Credits are an optional per-account allowance: an account with no credits field has no limit. */
+/** Premium is a stored flag with an optional end date. Credits now live in credits.js; the old users/<id>.json "credits" field is no longer read for enforcement. */
 const premiumActive = rec => rec?.premium?.active === true && (!rec.premium.until || Date.parse(rec.premium.until) > Date.now());
-const planOf = rec => ({ premium: premiumActive(rec), premiumUntil: premiumActive(rec) ? rec.premium.until || null : null, credits: Number.isFinite(rec?.credits) ? rec.credits : null });
+const planOf = rec => ({ premium: premiumActive(rec), premiumUntil: premiumActive(rec) ? rec.premium.until || null : null });
 const ADMIN_ACCESS_PASSWORD = process.env.ADMIN_ACCESS_PASSWORD || '';
 /* With only ADMIN_ACCESS_PASSWORD set, a correct password signs in as this identity. Its token carries a signed pwAdmin flag that only /api/admin/login can issue. */
 const PASSWORD_ADMIN_EMAIL = 'administrator@viora.local';
@@ -112,8 +112,10 @@ const voice = createVoiceService();
 /* Spoken replies: one reply is cut into short pieces and each piece is one request, so this budget is larger than the recording one (120 a minute per account). */
 const speech = createSpeechService();
 const speakHits = new Map();
+const speakUnits = new Map();
+const SPEAK_CHUNKS_PER_CHARGE = 25;
 const speakLimited = (k) => { const n = Date.now(), a = (speakHits.get(k) || []).filter((t) => n - t < 60e3); a.push(n); speakHits.set(k, a); return a.length > 120; };
-const cors = () => ({ 'Access-Control-Allow-Origin': SITE || '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Vary': 'Origin' });
+const cors = () => ({ 'Access-Control-Allow-Origin': SITE || '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Expose-Headers': 'X-Viora-Credits', 'Vary': 'Origin' });
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', ...cors() }); res.end(JSON.stringify(obj)); };
 const readBody = (req, max = 2e6) => new Promise((ok, no) => { let n = 0, b = ''; req.on('data', (c) => { n += c.length; if (n > max) { no(new Error('too big')); req.destroy(); } else b += c; }); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch { no(new Error('bad json')); } }); req.on('error', no); });
 const accountAuthCache = new Map();
@@ -159,7 +161,7 @@ async function recordSeen(email, ip) {
   } catch (e) { seenCache.delete(who); console.warn('Could not record the visitor address:', e?.message || e); }
 }
 
-async function writeAdminAudit(actor, action, target, outcome, details = {}) {
+async function writeAdminAudit(actor, action, target, outcome, details = {}, tag = '') {
   if (!b2Ready()) return false;
   const event = {
     at: new Date().toISOString(),
@@ -169,7 +171,8 @@ async function writeAdminAudit(actor, action, target, outcome, details = {}) {
     outcome: String(outcome || '').slice(0, 40),
     details
   };
-  const key = 'admin/audit/' + Date.now() + '_' + crypto.randomUUID() + '.json';
+  /* A tag (letters only) is put in the object name so one kind of event can be listed without opening every record. */
+  const key = 'admin/audit/' + Date.now() + '_' + (/^[a-z]{2,20}$/.test(tag) ? tag + '_' : '') + crypto.randomUUID() + '.json';
   try { await putJson(key, event); return true; }
   catch (error) { console.error('admin audit write failed:', error?.message || error); return false; }
 }
@@ -179,6 +182,50 @@ const storageAdmin = createStorageAdmin({
 });
 const backups = createBackupService();
 const storageTester = createStorageTester();
+/* ================= Credits (credits.js) =================
+   The server is the only source of truth: costs come from the stored configuration, balances from credits/<id>.json,
+   and every change runs through one queue per account. The browser only displays what these routes return. */
+const credits = createCreditService({ getJson, putJson, ready: b2Ready });
+/* If credit storage cannot be reached at all (primary and secondary B2 both failing), answers are still allowed by default,
+   matching how chat already behaves during a storage outage. Set CREDITS_FAIL_OPEN=false to refuse paid requests instead. */
+const CREDITS_FAIL_OPEN = !/^(0|false|no|off)$/i.test(String(process.env.CREDITS_FAIL_OPEN || '').trim());
+const creditPlanCache = new Map();
+/** Whether this account is exempt (administrator or premium, as the credit configuration says). Cached for 10 s. */
+async function creditExempt(user, config) {
+  const email = normEmail(user.email);
+  const isAdminIdentity = ADMIN_EMAILS.has(email) || (user.pwAdmin === true && email === PASSWORD_ADMIN_EMAIL);
+  if (isAdminIdentity && config.exemptAdmins) return true;
+  let hit = creditPlanCache.get(email);
+  if (!hit || hit.until < Date.now()) {
+    const record = await getJson(userKey(email));
+    hit = { admin: record?.role === 'admin', premium: premiumActive(record), until: Date.now() + 10e3 };
+    creditPlanCache.set(email, hit);
+  }
+  return (config.exemptAdmins && hit.admin) || (config.exemptPremium && hit.premium);
+}
+const creditHeader = (reservation) => reservation?.credits ? JSON.stringify({ remaining: reservation.credits.remaining, total: reservation.credits.total, used: reservation.credits.used, resetAt: reservation.credits.resetAt, cost: reservation.cost, feature: reservation.feature }) : null;
+/** Charges an AI request before it runs. Returns the reservation, or null after it has already answered the request (402/409/503).
+    The credits are given back automatically if the response ends without a successful (2xx) answer. */
+async function chargeCredits(req, res, user, { feature, cost, requestId = '', detail = null, settle = true }) {
+  if (!b2Ready()) return { charged: false, exempt: true };
+  let reservation;
+  try {
+    const config = await credits.getConfig();
+    if (!config.enabled) return { charged: false, exempt: true };
+    const exempt = await creditExempt(user, config);
+    reservation = await credits.reserve(normEmail(user.email), { feature, cost: typeof cost === 'function' ? cost(config) : cost, requestId, exempt, detail });
+  } catch (error) {
+    if (error instanceof CreditError) { json(res, error.status, { code: error.code, error: error.message, ...error.extra }); return null; }
+    console.error('[credits] could not check credits:', error?.message || error);
+    if (CREDITS_FAIL_OPEN) return { charged: false, exempt: true };
+    json(res, 503, { code: 'credits_unavailable', error: 'Your credits could not be checked right now, so nothing was charged. Please try again in a moment.' });
+    return null;
+  }
+  const header = creditHeader(reservation);
+  if (header && !res.headersSent) res.setHeader('X-Viora-Credits', header);
+  if (settle) credits.settleOnClose(res, normEmail(user.email), reservation);
+  return reservation;
+}
 async function adminAuth(req) {
   const user = await userOf(req);
   if (!user || !user.email) return { code: 401, error: 'Please sign in again.' };
@@ -247,6 +294,7 @@ async function deleteAccountStorageVersions(email, digest) {
     ...passkeys.map(p => ({ prefix: passkeyIndexKey(p.id), exact: true })),
     { prefix: userKey(email), exact: true },
     { prefix: plannerKey(email), exact: true },
+    { prefix: creditKey(email), exact: true },
     // Lookup data from the removed Personal Intelligence feature may still exist for older accounts; keep purging it on deletion.
     { prefix: `intel/${digest}.json`, exact: true },
     { prefix: `intel/${digest}.jobs.json`, exact: true },
@@ -626,6 +674,8 @@ async function handlePlanner(req, res, u) {
     let body; try { body = await readBody(req, 12000); } catch { return json(res, 400, { error: 'Invalid assistant request.' }); }
     const command = plannerText(body.command, 2000);
     if (!command) return json(res, 400, { error: 'Enter a Planner request.' });
+    const plannerCharge = await chargeCredits(req, res, user, { feature: 'planner', cost: config => config.costs.planner, requestId: typeof body.requestId === 'string' && body.requestId ? 'planner:' + crypto.createHash('sha1').update(body.requestId.slice(0, 120) + '|' + command).digest('hex').slice(0, 32) : '' });
+    if (!plannerCharge) return;
     let timeZone = String(body.timeZone || 'UTC').slice(0, 80);
     try { new Intl.DateTimeFormat('en', { timeZone }).format(new Date()); } catch { timeZone = 'UTC'; }
     const localNow = new Intl.DateTimeFormat('sv-SE', { timeZone, dateStyle: 'short', timeStyle: 'short' }).format(new Date());
@@ -1014,6 +1064,40 @@ const handlePasskeys = createPasskeyService({
   audit: writeAdminAudit, limited: k => limited(k, 20), clientKey: proxiedIp, forgetAuthCache: email => accountAuthCache.delete(email)
 });
 
+/** An email, or an account id, to the account's email. */
+async function adminResolveAccount(value) {
+  const v = String(value || '').trim().slice(0, 254);
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return normEmail(v);
+  if (!/^[A-Za-z0-9-]{8,80}$/.test(v)) return '';
+  try { const { rows } = await readAdminUsers(); return normEmail(rows.find(row => row.accountId === v)?.email || ''); } catch { return ''; }
+}
+async function adminCreditAdjust(res, actor, body, { legacy = false } = {}) {
+  if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+  const email = await adminResolveAccount(body?.email || body?.id);
+  const action = String(body?.action || '');
+  if (!email) return json(res, 400, { error: 'Send a valid account email or id.' });
+  if (!['grant', 'remove', 'allowance', 'reset'].includes(action)) return json(res, 400, { error: 'The action must be grant, remove, allowance or reset.' });
+  const reason = typeof body.reason === 'string' ? body.reason.slice(0, 200) : '';
+  try {
+    const record = await getJson(userKey(email));
+    if (!record) return json(res, 404, { error: 'User account was not found.' });
+    const allowance = body.allowance === null || body.allowance === 'default' ? null : body.allowance;
+    const { before, after } = await credits.adminChange(email, action, { amount: body.amount, allowance, clearBonus: body.clearBonus === true, reason, actor });
+    await writeAdminAudit(actor, 'credits_' + action, email, 'success', {
+      amount: Number.isInteger(body.amount) ? body.amount : undefined, allowance: action === 'allowance' ? allowance : undefined, clearBonus: action === 'reset' ? body.clearBonus === true : undefined,
+      reason: reason || undefined,
+      before: { remaining: before.remaining, allowance: before.allowance, bonus: before.bonus, resetAt: before.resetAt },
+      after: { remaining: after.remaining, allowance: after.allowance, bonus: after.bonus, resetAt: after.resetAt }
+    }, 'credits');
+    /* The legacy route answered with the balance as a number. */
+    return json(res, 200, legacy ? { ok: true, email, credits: after.remaining, creditStatus: after } : { ok: true, email, action, before, credits: after });
+  } catch (error) {
+    if (error instanceof CreditError) return json(res, error.status, { code: error.code, error: error.message });
+    console.error('[credits] admin change failed:', error?.message || error);
+    await writeAdminAudit(actor, 'credits_' + action, email, 'failed', { reason: reason || undefined }, 'credits');
+    return json(res, 503, { error: 'The credit change could not be saved.' });
+  }
+}
 async function handleAdmin(req, res, u) {
   const auth = await adminAuth(req);
   if (auth.code) return json(res, auth.code, { error: auth.error });
@@ -1133,11 +1217,10 @@ async function handleAdmin(req, res, u) {
       const createdToday = rows.filter(row => String(row.createdAt || '').slice(0, 10) === today).length;
       const createdWeek = rows.filter(row => Date.parse(row.createdAt || '') >= now - 7 * day).length;
       const premiumUsers = rows.filter(row => premiumActive(row)).length;
-      const creditRows = rows.filter(row => Number.isFinite(row.credits));
-      const creditsRemaining = creditRows.reduce((sum, row) => sum + Math.max(0, row.credits), 0);
+      let creditConfig = null; try { creditConfig = await credits.getConfig(); } catch {}
       return json(res, 200, {
         users: { total: rows.length, complete: !truncated, newToday: truncated ? null : createdToday, newWeek: truncated ? null : createdWeek, recentSignIns30d: truncated ? null : recentUsers, active30d: truncated ? null : recentUsers, premium: truncated ? null : premiumUsers, free: truncated ? null : rows.length - premiumUsers },
-        credits: { accountsWithBalance: truncated ? null : creditRows.length, remainingBalance: truncated ? null : creditsRemaining, usageTracked: false, usageNote: 'Credit consumption events are not persisted by the current service.' },
+        credits: { enabled: creditConfig?.enabled ?? null, defaultAllowance: creditConfig?.defaultAllowance ?? null, windowHours: creditConfig?.windowHours ?? null, usageTracked: true, usageNote: 'Per-account balances, resets and usage are in Credit Management.' },
         ai: { requestsSince: runtimeMetrics.startedAt, submittedRequests: runtimeMetrics.aiRequests, thinkRequests: runtimeMetrics.thinkRequests, byAssistant: runtimeMetrics.byAssistant },
         unavailable: { conversations: 'Chat histories stay in each user’s browser and are not collected by the server.', uploadedFiles: 'Uploads are processed for a request and are not stored as an admin metric.', estimatedCost: 'Provider billing data is not available to this server.', systemErrors: 'The current server does not persist a searchable admin error feed.' },
         history: truncated ? 'User totals are a lower bound because the account listing reached its safety limit.' : null
@@ -1160,7 +1243,7 @@ async function handleAdmin(req, res, u) {
         roleManagedBy: ADMIN_EMAILS.has(normEmail(row.email)) ? 'server environment' : 'admin',
         provider: row.provider === 'password' ? 'password' : 'google', emailVerified: row.provider === 'password' ? row.emailVerified === true : true,
         status: row.status === 'suspended' ? 'suspended' : 'active',
-        premium: premiumActive(row), premiumUntil: premiumActive(row) ? row.premium.until || null : null, credits: Number.isFinite(row.credits) ? row.credits : null,
+        premium: premiumActive(row), premiumUntil: premiumActive(row) ? row.premium.until || null : null,
         lastIp: String(row.lastIp || '').slice(0, 45), lastSeenAt: row.lastSeenAt || null,
         ips: Array.isArray(row.ips) ? row.ips.slice(0, 10).map(e => ({ ip: String((e && e.ip) || '').slice(0, 45), firstAt: (e && e.firstAt) || null, lastAt: (e && e.lastAt) || null })) : [],
         location: adminLocation(row)
@@ -1260,28 +1343,115 @@ async function handleAdmin(req, res, u) {
       return json(res, 503, { error: 'The premium change could not be saved.' });
     }
   }
+  /* Legacy credit route kept for older admin pages: "set" changes the account's allowance, "delta" grants or removes bonus credits. */
   if (req.method === 'POST' && path === '/api/admin/users/credits') {
     let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
     const email = normEmail(body.email);
     const hasSet = body.set !== undefined && body.set !== null, hasDelta = body.delta !== undefined && body.delta !== null;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || hasSet === hasDelta) return json(res, 400, { error: 'Send a valid email and exactly one of "set" or "delta".' });
     const n = Number(hasSet ? body.set : body.delta);
-    if (!Number.isInteger(n) || Math.abs(n) > 1e6 || (hasSet && n < 0)) return json(res, 400, { error: 'Credits must be a whole number (set: 0 to 1,000,000; delta: within ±1,000,000).' });
+    if (!Number.isInteger(n) || Math.abs(n) > 1e6 || (hasSet && n < 0) || (hasDelta && n === 0)) return json(res, 400, { error: 'Credits must be a whole number (set: 0 to 1,000,000; delta: within ±1,000,000, not 0).' });
+    body = hasSet ? { email, action: 'allowance', allowance: n, reason: body.reason } : { email, action: n > 0 ? 'grant' : 'remove', amount: Math.abs(n), reason: body.reason };
+    return await adminCreditAdjust(res, actor, body, { legacy: true });
+  }
+  if (path === '/api/admin/credits/config') {
     if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
-    try {
-      return await withAccountLock(userKey(email), async () => {
-      const key = userKey(email), record = await getJson(key);
-      if (!record) return json(res, 404, { error: 'User account was not found.' });
-      const before = Number.isFinite(record.credits) ? record.credits : null;
-      record.credits = hasSet ? n : Math.max(0, (before ?? 0) + n);
-      await putJson(key, record);
-      await writeAdminAudit(actor, 'credits_changed', email, 'success', { from: before, to: record.credits });
-      return json(res, 200, { ok: true, email, ...planOf(record) });
-      });
-    } catch {
-      await writeAdminAudit(actor, 'credits_changed', email, 'failed', {});
-      return json(res, 503, { error: 'The credit change could not be saved.' });
+    if (req.method === 'GET') {
+      try { return json(res, 200, { config: await credits.getConfig({ fresh: true }), catalog: FEATURE_CATALOG }); }
+      catch { return json(res, 503, { error: 'The credit configuration could not be read.' }); }
     }
+    if (req.method !== 'POST') return json(res, 405, { error: 'Use GET or POST.' });
+    let body; try { body = await readBody(req, 8000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
+    const update = {};
+    for (const k of ['enabled', 'exemptAdmins', 'exemptPremium', 'defaultAllowance', 'windowHours', 'costs']) if (k in body) update[k] = body[k];
+    try {
+      const { before, after } = await credits.saveConfig(update, actor);
+      creditPlanCache.clear();
+      const changed = {};
+      for (const k of ['enabled', 'exemptAdmins', 'exemptPremium', 'defaultAllowance', 'windowHours']) if (before[k] !== after[k]) changed[k] = { from: before[k], to: after[k] };
+      for (const id of Object.keys(after.costs)) if (before.costs[id] !== after.costs[id]) changed['cost.' + id] = { from: before.costs[id], to: after.costs[id] };
+      await writeAdminAudit(actor, 'credits_config_changed', 'credits/config', 'success', { changed, reason: typeof body.reason === 'string' ? body.reason.slice(0, 200) : undefined }, 'credits');
+      return json(res, 200, { ok: true, config: after, changed });
+    } catch (error) {
+      if (error instanceof CreditError) return json(res, error.status, { code: error.code, error: error.message });
+      await writeAdminAudit(actor, 'credits_config_changed', 'credits/config', 'failed', {}, 'credits');
+      return json(res, 503, { error: 'The credit configuration could not be saved.' });
+    }
+  }
+  if (req.method === 'GET' && path === '/api/admin/credits/users') {
+    if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+    const q = String(u.searchParams.get('q') || '').trim().toLowerCase().slice(0, 200);
+    const filter = ['all', 'active', 'low', 'empty', 'bonus', 'custom'].includes(u.searchParams.get('filter')) ? u.searchParams.get('filter') : 'all';
+    const pageSize = Math.min(100, Math.max(5, Number.parseInt(u.searchParams.get('pageSize') || '25', 10) || 25));
+    const page = Math.max(1, Number.parseInt(u.searchParams.get('page') || '1', 10) || 1);
+    try {
+      const { rows, truncated } = await readAdminUsers();
+      let matched = rows.filter(row => !q || [row.email, row.name, row.accountId].some(v => String(v || '').toLowerCase().includes(q)));
+      matched.sort((a, b) => String(a.email).localeCompare(String(b.email)));
+      const withCredits = async list => {
+        const out = [];
+        for (let i = 0; i < list.length; i += 25) out.push(...await Promise.all(list.slice(i, i + 25).map(async row => {
+          let view = null; try { view = (await credits.peek(normEmail(row.email))).view; } catch {}
+          return { email: row.email, name: row.name || '', accountId: row.accountId || null, role: row.role || 'user', status: row.status || 'active', premium: premiumActive(row), admin: ADMIN_EMAILS.has(normEmail(row.email)) || row.role === 'admin', lastLoginAt: row.lastLoginAt || null, credits: view };
+        })));
+        return out;
+      };
+      let result, total, filterTruncated = false;
+      if (filter === 'all') {
+        total = matched.length;
+        result = await withCredits(matched.slice((page - 1) * pageSize, page * pageSize));
+      } else {
+        const cap = matched.slice(0, 1000), all = await withCredits(cap);
+        const keep = all.filter(row => {
+          const c = row.credits; if (!c) return false;
+          if (filter === 'active') return !!c.resetAt;
+          if (filter === 'empty') return c.remaining <= 0;
+          if (filter === 'low') return c.remaining > 0 && c.total > 0 && c.remaining / c.total <= 0.2;
+          if (filter === 'bonus') return c.bonus > 0;
+          return c.allowanceOverride !== null;
+        });
+        total = keep.length; result = keep.slice((page - 1) * pageSize, page * pageSize);
+        filterTruncated = matched.length > cap.length;
+      }
+      return json(res, 200, { users: result, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), truncated, filterTruncated, config: await credits.getConfig() });
+    } catch (error) {
+      console.error('[credits] admin list failed:', error?.message || error);
+      return json(res, 503, { error: 'Accounts could not be read.' });
+    }
+  }
+  if (req.method === 'GET' && path === '/api/admin/credits/user') {
+    if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+    const email = await adminResolveAccount(u.searchParams.get('email') || u.searchParams.get('id') || '');
+    if (!email) return json(res, 404, { error: 'User account was not found.' });
+    try {
+      const record = await getJson(userKey(email));
+      if (!record) return json(res, 404, { error: 'User account was not found.' });
+      const view = await credits.status(email, { includeLedger: 250, admin: true });
+      return json(res, 200, { user: { email: record.email || email, name: record.name || '', accountId: record.accountId || null, role: record.role || 'user', status: record.status || 'active', premium: premiumActive(record), admin: ADMIN_EMAILS.has(email) || record.role === 'admin' }, credits: view });
+    } catch { return json(res, 503, { error: 'Credits could not be read.' }); }
+  }
+  if (req.method === 'POST' && path === '/api/admin/credits/adjust') {
+    let body; try { body = await readBody(req, 4000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
+    return await adminCreditAdjust(res, actor, body);
+  }
+  if (req.method === 'GET' && path === '/api/admin/credits/audit') {
+    if (!b2Ready()) return json(res, 503, { error: 'Audit storage is not configured.' });
+    const target = normEmail(u.searchParams.get('email') || '');
+    try {
+      const keys = []; let token = '';
+      while (keys.length < 50000) {
+        const pageKeys = await listKeys('admin/audit/', token, 1000);
+        keys.push(...pageKeys.keys.filter(k => /^admin\/audit\/\d+_credits_/.test(k)));
+        if (!pageKeys.truncated || !pageKeys.nextToken) break;
+        token = pageKeys.nextToken;
+      }
+      const recent = keys.sort().reverse().slice(0, target ? 1000 : 200), events = [];
+      for (let i = 0; i < recent.length && events.length < 200; i += 25) {
+        const batch = await Promise.all(recent.slice(i, i + 25).map(async key => { try { return await getJson(key); } catch { return null; } }));
+        events.push(...batch.filter(e => e && (!target || normEmail(e.target) === target)));
+      }
+      return json(res, 200, { events: events.slice(0, 200) });
+    } catch { return json(res, 503, { error: 'Audit records could not be read.' }); }
   }
   if (req.method === 'GET' && path === '/api/admin/activity') {
     if (!b2Ready()) return json(res, 503, { error: 'Audit storage is not configured.' });
@@ -1612,22 +1782,11 @@ async function chat(req, res, user) {
   const b = await readBody(req, 16e6), a = ASSIST[b.assistant];
   if (!a || !Array.isArray(b.messages) || !b.messages.length) return json(res, 400, { error: 'Bad request.' });
   const dupKey = user.email + '|' + b.assistant + (b.think === true ? '|think|' : '|') + crypto.createHash('sha1').update(JSON.stringify(b.messages.slice(-3).map(m => [m && m.role, String(m && m.content || '').slice(0, 2000)]))).digest('hex');
-  /* Credits (only when CREDITS_ENFORCED is on): an account with a credit balance spends one per answer. Premium accounts, administrators and
-     accounts with no balance are never limited. Short internal calls such as chat titles are free. */
-  if (CREDITS_ENFORCED && b2Ready() && !ADMIN_EMAILS.has(user.email) && !(Number.isInteger(b.max_tokens) && b.max_tokens <= 64)) {
-    try {
-      const key = userKey(user.email);
-      const spent = await withAccountLock(key, async () => {
-        const record = await getJson(key);
-        if (record && record.role !== 'admin' && !premiumActive(record) && Number.isFinite(record.credits)) {
-          if (record.credits <= 0) return false;
-          record.credits -= 1; await putJson(key, record);
-        }
-        return true;
-      });
-      if (!spent) return json(res, 402, { code: 'out_of_credits', error: 'You are out of credits. Ask the site owner for more, or upgrade to premium.' });
-    } catch { /* storage hiccup: never block a chat because the balance could not be read */ }
-  }
+  /* Credits: priced on the server from this request's shape (assistant, research depth, Think mode, attachments) and
+     charged once here, however many internal model calls (classifier, research, review, retries) the answer needs.
+     If no answer is delivered the credits are returned when the response closes. */
+  const charged = await chargeCredits(req, res, user, { feature: b.assistant, cost: config => creditsChatCost(b, config).cost, requestId: b.creditRequestId, detail: { assistant: b.assistant, think: b.think === true, research: b.researchMode === 'deep' ? 'deep' : undefined } });
+  if (!charged) return;
   const dupStarted = inflightChats.get(dupKey);
   if (dupStarted && Date.now() - dupStarted.at < 4000) return json(res, 409, { error: 'This message is already being answered.' });
   const dupEntry = { at: Date.now() };
@@ -2137,6 +2296,8 @@ http.createServer(async (req, res) => {
       if (req.method === 'GET') return json(res, 200, await voice.status());
       if (req.method !== 'POST') return json(res, 405, { error: 'Use POST with the recorded audio.' });
       if (voiceLimited(user.email)) return json(res, 429, { code: 'rate_limited', error: 'Slow down a little, then try again.' });
+      const voiceCharge = await chargeCredits(req, res, user, { feature: 'voiceInput', cost: config => config.costs.voiceInput, requestId: u.searchParams.get('requestId') || '' });
+      if (!voiceCharge) return;
       return await voice.handle(req, res, u, { json, user });
     }
     if (u.pathname === '/api/speak') {
@@ -2147,6 +2308,27 @@ http.createServer(async (req, res) => {
       if (speakLimited(user.email)) return json(res, 429, { code: 'rate_limited', error: 'Slow down a little, then try again.' });
       let body;
       try { body = await readBody(req, 4000); } catch { return json(res, 400, { code: 'bad_request', error: 'That request could not be read.' }); }
+      /* One spoken reply is split into many short pieces. The first piece of a reply pays for up to 25 pieces of that
+         reply (replyId); later pieces reuse that charge. A piece without a replyId is charged on its own. */
+      const replyId = typeof body?.replyId === 'string' && /^[A-Za-z0-9_-]{6,80}$/.test(body.replyId) ? body.replyId : '';
+      let speakRequestId = '', firstPiece = true;
+      if (replyId) {
+        const unitKey = normEmail(user.email) + '|' + replyId, unit = speakUnits.get(unitKey) || { count: 0, at: Date.now() };
+        unit.count += 1; unit.at = Date.now(); speakUnits.set(unitKey, unit);
+        if (speakUnits.size > 5000) for (const [k, v] of speakUnits) if (Date.now() - v.at > 30 * 60e3) speakUnits.delete(k);
+        speakRequestId = 'speak:' + replyId + ':' + Math.floor((unit.count - 1) / SPEAK_CHUNKS_PER_CHARGE);
+        firstPiece = (unit.count - 1) % SPEAK_CHUNKS_PER_CHARGE === 0;
+      }
+      let speakCharge = { charged: false };
+      try {
+        const config = b2Ready() ? await credits.getConfig() : { enabled: false };
+        if (config.enabled && !(await creditExempt(user, config))) speakCharge = await credits.reserve(normEmail(user.email), { feature: 'voiceOutput', cost: config.costs.voiceOutput, requestId: speakRequestId });
+      } catch (error) {
+        if (error instanceof CreditError && error.code === 'duplicate_request') speakCharge = { charged: false, reused: true };
+        else if (error instanceof CreditError) return json(res, error.status, { code: error.code, error: error.message, ...error.extra });
+        else if (!CREDITS_FAIL_OPEN) { console.error('[credits] speech check failed:', error?.message || error); return json(res, 503, { code: 'credits_unavailable', error: 'Your credits could not be checked right now, so nothing was charged.' }); }
+      }
+      if (speakCharge.charged) { const h = creditHeader(speakCharge); if (h) res.setHeader('X-Viora-Credits', h); if (firstPiece) credits.settleOnClose(res, normEmail(user.email), speakCharge); }
       const gone = new AbortController(); // the browser hung up (interrupted, stopped, left the page): stop working for it
       res.once('close', () => { if (!res.writableEnded) gone.abort(); });
       try {
@@ -2245,6 +2427,24 @@ http.createServer(async (req, res) => {
       }
     }
 
+    // This account's credits: balance, allowance, reset time, costs and recent usage. Read-only: nothing here can change a balance.
+    if (u.pathname === '/api/credits') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      if (req.method !== 'GET') return json(res, 405, { error: 'Credits can only be read here.' });
+      if (limited('credits:' + normEmail(user.email), 90)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+      if (!b2Ready()) return json(res, 200, { enabled: false, unlimited: true, catalog: FEATURE_CATALOG });
+      try {
+        const config = await credits.getConfig();
+        const view = await credits.status(normEmail(user.email), { exempt: await creditExempt(user, config), includeLedger: 25 });
+        res.setHeader('Cache-Control', 'no-store');
+        return json(res, 200, { ...view, catalog: FEATURE_CATALOG.map(({ id, label, group, hint }) => ({ id, label, group, hint })) });
+      } catch (error) {
+        console.error('[credits] status failed:', error?.message || error);
+        return json(res, 503, { error: 'Your credits could not be read right now.' });
+      }
+    }
+
     // The sign-up questions and this user's saved answers (stored in Backblaze B2).
     if (req.method === 'GET' && u.pathname === '/api/linux/usage') {
       const user = await userOf(req);
@@ -2259,7 +2459,12 @@ http.createServer(async (req, res) => {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });
       if (!b2Ready()) return json(res, 200, { premium: false, premiumUntil: null, credits: null, enforced: false });
-      try { const record = await getJson(userKey(user.email)); return json(res, 200, { ...planOf(record), enforced: CREDITS_ENFORCED, name: record?.name || user.name || null, createdAt: record?.createdAt || null, provider: record?.provider || record?.signedUpVia || 'google' }); }
+      try {
+        const record = await getJson(userKey(user.email));
+        let creditView = null;
+        try { const config = await credits.getConfig(); creditView = await credits.status(normEmail(user.email), { exempt: await creditExempt(user, config), includeLedger: 0 }); } catch {}
+        return json(res, 200, { ...planOf(record), credits: creditView ? (creditView.unlimited ? null : creditView.remaining) : null, creditStatus: creditView, enforced: !!creditView?.enabled, name: record?.name || user.name || null, createdAt: record?.createdAt || null, provider: record?.provider || record?.signedUpVia || 'google' });
+      }
       catch { return json(res, 503, { error: 'Your plan could not be read right now.' }); }
     }
     if (u.pathname === '/api/account/profile' && req.method === 'POST') {
@@ -2317,6 +2522,7 @@ http.createServer(async (req, res) => {
         answerCache.delete(email);
         seenCache.delete(email);
         plannerWriteQueues.delete(email);
+        creditPlanCache.delete(email);
         return json(res, 200, { ok: true, deleted: true });
         });
       } catch (error) {

@@ -132,7 +132,7 @@ test('website OAuth requires explicit sign-up and verifies account state after G
   assert.equal(response.status, 200, 'administrator can grant a time-limited premium plan');
   assert.equal((await response.json()).premium, true);
   response = await fetch(`${base}/api/admin/users/credits`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({ email: otherEmail, set: 125 }) });
-  assert.equal(response.status, 200, "administrator can set a user's credit balance");
+  assert.equal(response.status, 200, "administrator can set a user's credit allowance (legacy route)");
   assert.equal((await response.json()).credits, 125);
   response = await fetch(`${base}/api/admin/users/role`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({ email: otherEmail, role: 'admin' }) });
   assert.equal(response.status, 200, 'administrator can grant a stored admin role');
@@ -161,8 +161,8 @@ test('website OAuth requires explicit sign-up and verifies account state after G
   assert.equal(overview.users.total, 2);
   assert.equal(overview.users.premium, 1);
   assert.equal(overview.users.free, 1);
-  assert.equal(overview.credits.remainingBalance, 125);
-  assert.equal(overview.credits.usageTracked, false, 'credit consumption is not fabricated when it is not persisted');
+  assert.equal(overview.credits.enabled, true, 'the credit system is reported as enabled');
+  assert.equal(overview.credits.usageTracked, true, 'credit usage is now persisted in the per-account ledger');
 
   response = await fetch(`${base}/api/admin/storage/summary`, { headers: adminHeaders });
   assert.equal(response.status, 200, 'storage summary is protected but available to a server-authorized admin');

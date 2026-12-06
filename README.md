@@ -33,7 +33,8 @@ The protected admin API exposes bucket metadata, paginated object inventory, and
 - `planner-files/`: Planner task attachments.
 - `intel/`: legacy data from the removed Personal Intelligence feature (no longer read; purged on account deletion).
 - `labs/`: Labs CMS tool/article JSON and uploaded media.
-- `users/`: account identity, profile, plan, and credit records (**protected**).
+- `users/`: account identity, profile and plan records (**protected**). The old `credits` field there is no longer read.
+- `credits/`: per-account credit balances, reset times and usage ledger, plus `credits/config.json` (**protected**).
 - `deleted/`: account-deletion tombstones (**protected**).
 - `admin/audit/`: administrator audit events (**protected**).
 
@@ -88,6 +89,54 @@ accurate. Web page content is treated as untrusted data, never as instructions. 
 to returned source URLs, and source passages are supplied to the model; however, the API does not
 independently verify every final claim against its cited page. The assistant must state when evidence is
 missing, conflicting, or snippet-only, and must not claim independent fact verification.
+
+## Credits (`credits.js`)
+
+Every AI request is priced and charged on the server. The browser only displays what `GET /api/credits` and the
+`X-Viora-Credits` response header say.
+
+**Balance.** Each account has an *allowance* (default 50, or a custom value set by an admin) that refills on a rolling
+window (default 5 hours), plus *bonus credits* granted by admins. Paid requests spend the allowance first, then bonus.
+Bonus credits never expire and are not touched by a window reset.
+
+**Rolling window.** The window starts with the first paid request after a full allowance: `resetAt = then + windowHours`,
+stored in `credits/<sha256(email)>.json`. When the clock passes `resetAt` the allowance refills on the next read or
+write. Refreshing, signing out or switching devices all read the same stored timestamp, so none of them move it.
+
+**Charging.** A request is charged once, before the model runs, with a cost computed from the stored config and the
+request's shape (assistant, Deep Research, Think mode, attachments). Internal calls inside one answer (classifier,
+research, review, Humanizer retries) are never charged again. If the response ends without a 2xx answer (provider
+failure, validation error, the user cancelling before anything arrived) the credits are refunded automatically. A
+streamed answer that already started is charged. Clients may send `creditRequestId`; a repeated id is refused with
+409 and never charged twice (a refunded id may be retried).
+
+**Atomicity.** B2 has no transactions or conditional writes, so every change to one account runs through a FIFO queue
+in the process (read → change → write → next). This prevents double spending and negative balances on a **single
+instance**. Running several Render instances at once would need a shared lock (e.g. Redis) first.
+
+| Feature (config key) | Default |
+|---|---|
+| Viora Flash / normal chat (`flash`) | 1 |
+| Pro Search (`search`) | 2 |
+| Code & Math (`math`) | 2 |
+| Humanizer (`humanize`) | 2 |
+| Deep Research add-on (`deepResearch`) | +3 |
+| Think mode add-on (`think`) | +1 |
+| Image/video/audio add-on (`attachments`) | +1 |
+| Voice input (`voiceInput`) | 1 per recording |
+| Voice replies (`voiceOutput`) | 1 per reply (`replyId`, up to 25 audio pieces) |
+| Planner assistant (`planner`) | 1 |
+| Background helpers, ≤64 tokens (`utility`) | 0 |
+
+Admins and premium accounts are unlimited by default (both switchable). Environment: `CREDITS_ENABLED` (default
+true; the admin config overrides it once saved), `CREDITS_DEFAULT_ALLOWANCE` (default 50), `CREDITS_FAIL_OPEN`
+(default true: if both storage accounts are unreachable, answers are allowed rather than blocked; set `false` to refuse).
+
+Routes: `GET /api/credits` (own status, read-only). Admin: `GET /api/admin/credits/users?q=&filter=&page=&pageSize=`,
+`GET /api/admin/credits/user?email=|id=`, `POST /api/admin/credits/adjust` (`grant` / `remove` / `allowance` / `reset`,
+optional `reason`), `GET|POST /api/admin/credits/config`, `GET /api/admin/credits/audit`. Every admin change is written
+to the per-account ledger (with actor and reason) and to a separate `admin/audit/<ts>_credits_<id>.json` record.
+`POST /api/admin/users/credits` still works for older pages (`set` → allowance, `delta` → grant/remove).
 
 ## Admin control center
 
