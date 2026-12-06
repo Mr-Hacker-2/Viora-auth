@@ -1,0 +1,31 @@
+[Unit]
+Description=Viora Linux Engine (private execution service)
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+User=vioraengine
+Group=vioraengine
+EnvironmentFile=/etc/viora-engine/env
+WorkingDirectory=/opt/viora-engine
+ExecStart=/usr/bin/node /opt/viora-engine/src/server.js
+Restart=always
+RestartSec=3
+# Hard ceilings for the engine and every sandbox it starts: they all live in this cgroup, so a runaway command cannot take the host down.
+MemoryMax=8G
+CPUQuota=180%
+TasksMax=1024
+LimitCORE=0
+# The engine itself is locked down; commands run in bubblewrap on top of this.
+NoNewPrivileges=no
+ProtectSystem=strict
+ReadWritePaths=/var/lib/viora-engine
+PrivateTmp=no
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

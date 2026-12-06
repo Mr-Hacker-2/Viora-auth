@@ -1,0 +1,21 @@
+[Unit]
+Description=Viora Linux Engine egress proxy (allowlisted HTTPS only)
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+User=vioraproxy
+Group=vioraproxy
+EnvironmentFile=/etc/viora-engine/proxy.env
+WorkingDirectory=/opt/viora-engine
+ExecStart=/usr/bin/node /opt/viora-engine/src/proxy-main.js
+Restart=always
+RestartSec=3
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

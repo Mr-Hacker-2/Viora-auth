@@ -23,6 +23,9 @@ import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
 import { createCreditService, CreditError, FEATURE_CATALOG, creditKey, chatCost as creditsChatCost } from './credits.js';
+import { createEngineClient, linuxUserHash } from './linux-client.js';
+import { createLinuxCredits } from './linux-credits.js';
+import { likelyNeedsLinux, runAgent, SYSTEM_PROMPT as LINUX_SYSTEM_PROMPT } from './linux-agent.js';
 
 const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_SECRET } = process.env;
 const BASE = process.env.BASE_URL || 'https://viora-auth.onrender.com';
@@ -928,6 +931,131 @@ async function handlePasswordAuth(req, res, mode) {
   }
 }
 
+/* ---- Viora Linux Engine: a separate, private computer that only Viora's AI uses. Nothing below ever shows its address or secret to a browser or a prompt. ---- */
+const linuxEngine = createEngineClient({ url: process.env.LINUX_ENGINE_URL, secret: process.env.LINUX_ENGINE_SECRET, allowHttp: /^(1|true|yes|on)$/i.test(String(process.env.LINUX_ENGINE_ALLOW_HTTP || '')) });
+const linuxCredits = createLinuxCredits({ getJson, putJson, perWindow: Math.max(1, Number.parseInt(process.env.LINUX_CREDITS_PER_WINDOW, 10) || 1000), windowHours: Math.max(1, Number.parseInt(process.env.LINUX_WINDOW_HOURS, 10) || 5) });
+const LINUX_ASSISTANTS = new Set(['flash', 'search', 'math']);
+const LINUX_MAX_STEPS = Math.min(16, Math.max(1, Number.parseInt(process.env.LINUX_MAX_STEPS, 10) || 8));
+let linuxStatusCache = { at: 0, available: false };
+/** Whether new commands can run right now. Remembered for 15 seconds so a chat does not wait on a health check. */
+async function linuxAvailable() {
+  if (!linuxEngine.configured || !b2Ready()) return false;
+  if (Date.now() - linuxStatusCache.at < 15000) return linuxStatusCache.available;
+  let available = false;
+  try { available = !(await linuxEngine.status()).suspended; } catch { available = false; }
+  linuxStatusCache = { at: Date.now(), available };
+  return available;
+}
+const linuxUnlimited = user => ADMIN_EMAILS.has(user.email);
+
+async function linuxChat({ res, user, sys, msgs, modelChain, key, requestCtl, isGone, temperature }) {
+  let started = false;
+  const begin = () => { if (!started) { started = true; res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no', ...cors() }); } };
+  const emit = event => { if (isGone()) return; begin(); res.write('data: ' + JSON.stringify(event) + '\n\n'); };
+  let usedModel = '';
+  const callModel = async messages => {
+    let lastError = null;
+    for (const model of modelChain) {
+      if (isGone()) throw new Error('The request was cancelled.');
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 60000);
+      try {
+        const response = await fetch(`${NV}/chat/completions`, {
+          method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, messages: [{ role: 'system', content: sys + '\n\n' + LINUX_SYSTEM_PROMPT }, ...messages], temperature, max_tokens: 3072, stream: false }),
+          signal: AbortSignal.any([ctl.signal, requestCtl.signal])
+        });
+        if (!response.ok) { lastError = new Error('HTTP ' + response.status); continue; }
+        const text = String((await response.json())?.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
+        if (text) { usedModel = model; return text; }
+      } catch (e) { lastError = e; } finally { clearTimeout(timer); }
+    }
+    throw lastError || new Error('No model answered.');
+  };
+  let outcome;
+  try {
+    outcome = await runAgent({
+      messages: msgs, callModel, email: user.email, engine: linuxEngine, credits: linuxCredits, unlimited: linuxUnlimited(user),
+      emit, maxSteps: LINUX_MAX_STEPS, aborted: isGone
+    });
+  } catch (error) {
+    if (isGone()) return;
+    console.warn('Linux chat failed:', error?.message || error);
+    if (!started) return json(res, 502, { error: 'All available AI models failed or timed out. Please retry in a moment.' });
+    res.write('data: ' + JSON.stringify({ error: { message: 'The AI provider stopped answering while Viora was working. The Linux steps above did run.' } }) + '\n\n');
+    res.write('data: [DONE]\n\n'); return res.end();
+  }
+  if (isGone() || outcome.aborted) return;
+  begin();
+  if (usedModel) res.write('data: ' + JSON.stringify({ viora_meta: { model: usedModel, modelHeaderMs: 0 } }) + '\n\n');
+  const { log } = outcome;
+  let text = outcome.text;
+  if (!text) text = log.calls ? `I made ${log.calls} Linux call${log.calls === 1 ? '' : 's'} (${log.ok} succeeded, ${log.failed} failed) but could not write up the result. The details are shown above.` : 'I could not produce an answer. Please try again.';
+  for (let i = 0; i < text.length; i += 240) res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: text.slice(i, i + 240) } }] }) + '\n\n');
+  if (log.calls) res.write('data: ' + JSON.stringify({ viora_linux_summary: { calls: log.calls, ok: log.ok, failed: log.failed, creditsUsed: log.creditsUsed, creditsRemaining: log.snapshot?.remaining ?? null, resetsAt: log.snapshot?.resetsAt ?? null } }) + '\n\n');
+  res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+async function handleLinuxAdmin(req, res, u, actor) {
+  const path = u.pathname, creditsInfo = { perWindow: linuxCredits.perWindow, windowHours: linuxCredits.windowHours };
+  const needEngine = () => linuxEngine.configured ? null : json(res, 503, { error: 'The Linux Engine is not configured on this server.' });
+  const fail = (error, fallback) => json(res, error?.code === 'suspended' ? 423 : 502, { error: String(error?.message || fallback) });
+  if (req.method === 'GET' && path === '/api/admin/linux/status') {
+    if (!linuxEngine.configured) return json(res, 200, { configured: false, enabled: false, reachable: false, suspended: false, suspendedReason: null, error: null, engine: null, credits: creditsInfo });
+    try {
+      const { suspended, suspendedReason, ...engine } = await linuxEngine.status();
+      linuxStatusCache = { at: Date.now(), available: !suspended };
+      return json(res, 200, { configured: true, enabled: !suspended, reachable: true, suspended: !!suspended, suspendedReason: suspendedReason || null, error: null, engine, credits: creditsInfo });
+    } catch (error) {
+      linuxStatusCache = { at: Date.now(), available: false };
+      return json(res, 200, { configured: true, enabled: false, reachable: false, suspended: false, suspendedReason: null, error: String(error?.message || 'The Linux computer could not be reached.'), engine: null, credits: creditsInfo });
+    }
+  }
+  if (req.method === 'GET' && path === '/api/admin/linux/history') {
+    const blocked = needEngine(); if (blocked) return blocked;
+    const email = normEmail(u.searchParams.get('email') || '');
+    const limit = Math.min(200, Math.max(1, Number.parseInt(u.searchParams.get('limit'), 10) || 50));
+    try { return json(res, 200, await linuxEngine.history(limit, email ? linuxUserHash(email) : undefined)); } catch (error) { return fail(error, 'History could not be read.'); }
+  }
+  if (req.method === 'GET' && path === '/api/admin/linux/usage') {
+    const email = normEmail(u.searchParams.get('email') || '');
+    if (!email) return json(res, 400, { error: 'An email address is required.' });
+    if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+    return json(res, 200, await linuxCredits.usage(linuxUserHash(email), { unlimited: ADMIN_EMAILS.has(email) }));
+  }
+  if (req.method === 'POST' && ['/api/admin/linux/suspend', '/api/admin/linux/resume', '/api/admin/linux/restart'].includes(path)) {
+    const blocked = needEngine(); if (blocked) return blocked;
+    let body = {}; try { body = await readBody(req, 4000); } catch { return json(res, 400, { error: 'Invalid request.' }); }
+    const action = path.split('/').pop();
+    try {
+      const reason = String(body.reason || '').trim().slice(0, 300);
+      const result = action === 'suspend' ? await linuxEngine.suspend(reason) : action === 'resume' ? await linuxEngine.resume() : await linuxEngine.restart();
+      linuxStatusCache = { at: 0, available: false };
+      await writeAdminAudit(actor, 'linux_engine_' + action, 'linux engine', 'success', action === 'suspend' && reason ? { reason } : {});
+      return json(res, 200, { ok: true, ...(action === 'restart' ? {} : { suspended: action === 'suspend' }), ...(result?.ok === false ? { ok: false } : {}) });
+    } catch (error) {
+      await writeAdminAudit(actor, 'linux_engine_' + action, 'linux engine', 'failed');
+      return fail(error, 'The request to the Linux computer failed.');
+    }
+  }
+  if (req.method === 'POST' && path === '/api/admin/linux/workspace/reset') {
+    const blocked = needEngine(); if (blocked) return blocked;
+    let body; try { body = await readBody(req, 4000); } catch { return json(res, 400, { error: 'Invalid request.' }); }
+    const email = normEmail(body.email), confirm = normEmail(body.confirm);
+    if (!email || email !== confirm) return json(res, 400, { error: 'Type the account email twice to confirm.' });
+    try {
+      await linuxEngine.resetWorkspace(linuxUserHash(email));
+      await writeAdminAudit(actor, 'linux_workspace_reset', email, 'success');
+      return json(res, 200, { ok: true });
+    } catch (error) {
+      await writeAdminAudit(actor, 'linux_workspace_reset', email, 'failed');
+      return fail(error, 'The workspace could not be reset.');
+    }
+  }
+  return json(res, 404, { error: 'Not found.' });
+}
+
 const siteControl = createSiteControl({ b2Ready, getJson, putJson, listKeys, deleteObject, readBody, audit: writeAdminAudit, cors, json });
 /** Behind Render's proxy the last X-Forwarded-For entry is the address the proxy saw; used only to rate-limit anonymous requests. */
 const proxiedIp = req => String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket?.remoteAddress || 'unknown';
@@ -1345,6 +1473,7 @@ async function handleAdmin(req, res, u) {
       return json(res, 200, { events: events.sort((a, b) => String(b.at).localeCompare(String(a.at))), truncated: !!token });
     } catch { return json(res, 503, { error: 'Audit records could not be read.' }); }
   }
+  if (path.startsWith('/api/admin/linux/')) return handleLinuxAdmin(req, res, u, actor);
   if (req.method === 'GET' && path === '/api/admin/health') {
     const checkedAt = new Date().toISOString();
     let storage = b2Ready() ? 'configured' : 'not_configured';
@@ -1899,6 +2028,13 @@ async function chat(req, res, user) {
       ? [omni, 'meta/llama-3.2-90b-vision-instruct']
       : [...new Set(thinkPlan.chain)];
   if (b.assistant === 'humanize') return await humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig: a, thinkPlan, requestCtl, clientGone });
+  /* Viora's own Linux computer: used only when the request looks like it needs one, the computer is online and not suspended. */
+  if (LINUX_ASSISTANTS.has(b.assistant) && b.linux !== false && !videoRequested && !audioRequested && !visionRequested && linuxEngine.configured) {
+    const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
+    if (typeof lastUser?.content === 'string' && likelyNeedsLinux(lastUser.content) && await linuxAvailable()) {
+      return await linuxChat({ res, user, sys, msgs, modelChain, key, requestCtl, isGone: () => clientGone, temperature: 0.2 });
+    }
+  }
   let lastProviderStatus = 0, sawEmptyAnswer = false, bodyIter = null;
   let selectedModel = '';
   // Keep fallback attempts bounded: a slow first model must not make every
@@ -2310,6 +2446,15 @@ http.createServer(async (req, res) => {
     }
 
     // The sign-up questions and this user's saved answers (stored in Backblaze B2).
+    if (req.method === 'GET' && u.pathname === '/api/linux/usage') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      const enabled = linuxEngine.configured && b2Ready() && await linuxAvailable();
+      if (!enabled) return json(res, 200, { enabled: false, limit: linuxCredits.perWindow, used: 0, remaining: linuxCredits.perWindow, windowHours: linuxCredits.windowHours, resetsAt: null });
+      try { return json(res, 200, { enabled: true, ...(await linuxCredits.usage(linuxUserHash(user.email), { unlimited: linuxUnlimited(user) })) }); }
+      catch { return json(res, 200, { enabled: false, limit: linuxCredits.perWindow, used: 0, remaining: linuxCredits.perWindow, windowHours: linuxCredits.windowHours, resetsAt: null }); }
+    }
+
     if (req.method === 'GET' && u.pathname === '/api/account/plan') {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });
@@ -2371,6 +2516,8 @@ http.createServer(async (req, res) => {
         await putJson(tombstoneKey, { deletedAt: new Date().toISOString(), deletionComplete: false, accountId: session.accountId || currentRecord?.accountId || null, version: 2 });
         accountAuthCache.set(email, { allowed: false, until: Date.now() + 60 * 60e3 });
         const deletedVersions = await deleteAccountStorageVersions(email, digest);
+        /* Viora's Linux home for this account goes with it. A failure here must not block deletion; the admin can reset it by hand. */
+        if (linuxEngine.configured) { await linuxEngine.resetWorkspace(digest).catch(error => console.warn('Linux workspace deletion failed:', error?.message || error)); await deleteObject(`linux-usage/${digest}.json`).catch(() => {}); }
         await putJson(tombstoneKey, { deletedAt: new Date().toISOString(), deletionComplete: true, accountId: session.accountId || currentRecord?.accountId || null, deletedVersions, version: 2 });
         answerCache.delete(email);
         seenCache.delete(email);
