@@ -1,9 +1,36 @@
 import { buildResearchQueries, extractBookTitle, rankResearchSources, researchLimits, researchMode, sourceRecencyScore } from './research.js';
 
+const PROVIDER_TIMEOUT_MS = 4500;
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_MAX = 60;
+const searchCache = new Map();
+
 const STOP_WORDS = new Set(('a an the to for of in on at and or but with from by is are was were be plan make create help me my your our their this that what how when where why can could would should please today latest recent best good guide official trip travel itinerary vacation visit things attractions city country find search information about book books author authors internet web online contents chapters').split(' '));
 const words = value => [...new Set(String(value || '').toLowerCase().replace(/https?:\/\/\S+/g, ' ').replace(/[^a-z0-9]+/g, ' ').split(/\s+/).filter(word => word.length > 2 && !STOP_WORDS.has(word)))];
 const plainText = value => decodeXml(value).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 const normalizeTitle = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+/* Search engines default to US English. Detect the script so a Chinese, Arabic or Russian question is not
+   forced through en-US, which returns almost nothing relevant for it. */
+const CJK_TEXT = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+const ARABIC_TEXT = /[\u0600-\u06ff\u0750-\u077f]/;
+const CYRILLIC_TEXT = /[\u0400-\u04ff]/;
+export function searchLocale(query) {
+  const text = String(query || '');
+  if (CJK_TEXT.test(text)) return { country: '', lang: 'zh', news: { hl: 'zh-CN', gl: 'CN', ceid: 'CN:zh-Hans' } };
+  if (ARABIC_TEXT.test(text)) return { country: '', lang: 'ar', news: { hl: 'ar', gl: 'SA', ceid: 'SA:ar' } };
+  if (CYRILLIC_TEXT.test(text)) return { country: '', lang: 'ru', news: { hl: 'ru', gl: 'RU', ceid: 'RU:ru' } };
+  return { country: 'us', lang: 'en', news: { hl: 'en-US', gl: 'US', ceid: 'US:en' } };
+}
+
+const tokenSet = (value, limit = 60) => new Set(normalizeTitle(value).split(' ').filter(Boolean).slice(0, limit));
+function overlapScore(a, b) {
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared++;
+  return shared / (a.size + b.size - shared);
+}
 
 function decodeXml(value) {
   return String(value || '')
@@ -85,8 +112,9 @@ function normalizeResults(items, query, intent, bookTitle) {
     try {
       const title = plainText(item.title).slice(0, 200);
       const url = new URL(plainText(item.url));
-      const snippet = plainText(item.snippet).slice(0, intent === 'book' ? 1400 : 700);
-      if (!title || !/^https?:$/.test(url.protocol) || url.username || url.password) continue;
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password) continue;
+      const snippet = plainText(item.snippet).slice(0, 700);
+      if (!title) continue;
       const combinedTokens = new Set([...words(title), ...words(snippet), ...words(item.publisher || item.site)]);
       const overlap = queryTokens.filter(word => combinedTokens.has(word)).length;
       const titleMatches = queryTokens.filter(word => words(title).includes(word)).length;
@@ -94,6 +122,7 @@ function normalizeResults(items, query, intent, bookTitle) {
       const exactTitleMatch = !!bookTitle && (normalizedTitle === normalizeTitle(bookTitle) || normalizedTitle.startsWith(normalizeTitle(bookTitle) + ' '));
       const fullTitleMention = !!bookTitle && normalizeTitle(`${title} ${snippet}`).includes(normalizeTitle(bookTitle));
 
+      // Minimum match thresholds
       if (intent === 'book' && !exactTitleMatch) {
         const mustMatch = queryTokens.filter(word => word.length >= 5);
         const requiredMatches = Math.min(2, mustMatch.length);
@@ -103,7 +132,14 @@ function normalizeResults(items, query, intent, bookTitle) {
         if (overlap < minimumMatches || (queryTokens.length >= 4 && overlap / queryTokens.length < 0.3)) continue;
       }
 
-      let relevanceScore = exactTitleMatch ? 100 : overlap * 3 + titleMatches * 2;
+      // Source-type weight: gov/academic/docs get a small boost; personal/social get a small penalty
+      const st = sourceType(url.href);
+      const typeWeight = { government: 1.2, academic: 1.15, documentation: 1.1, other: 1.0 }[st] || 1.0;
+
+      // Freshness: apply recency boost for all intents (not just news)
+      const freshness = item.publishedAt ? sourceRecencyScore(item.publishedAt) : 0;
+
+      let relevanceScore = exactTitleMatch ? 100 : Math.round((overlap * 3 + titleMatches * 2) * typeWeight) + freshness;
       const text = `${title} ${snippet}`.toLowerCase();
       if (intent === 'travel') {
         if (/\b(dictionary|definition|thesaurus|word meaning|synonym|etymology)\b/i.test(text)) relevanceScore -= 12;
@@ -112,10 +148,31 @@ function normalizeResults(items, query, intent, bookTitle) {
         if (/\b(dictionary|definition|thesaurus|word meaning)\b/i.test(text)) relevanceScore -= 10;
         if (/\b(documentation|github|developer|api|reference|tutorial|release notes|stackoverflow|mozilla)\b/i.test(text)) relevanceScore += 3;
       } else if (intent === 'news') {
-        relevanceScore += sourceRecencyScore(item.publishedAt);
+        relevanceScore += freshness;
+      } else if (intent === 'general') {
+        // Small boost for sources with dates in the last 6 months
+        if (freshness > 0) relevanceScore += 1;
       }
 
+      // Syndicated copies: keep the strongest copy
       const canonical = url.href.replace(/[?#].*$/, '').replace(/\/$/, '').toLowerCase();
+      const titleKey = tokenSet(title);
+      const snippetKey = tokenSet(snippet, 40);
+      const duplicate = matches.find(old =>
+        old.titleKey.size >= 3 && titleKey.size >= 3 &&
+        overlapScore(old.titleKey, titleKey) >= 0.85 &&
+        (old.canonical === canonical || overlapScore(old.snippetKey, snippetKey) >= 0.7)
+      );
+      if (duplicate) {
+        if (relevanceScore > duplicate.relevanceScore) {
+          Object.assign(duplicate, {
+            title, url: url.href, snippet, relevanceScore,
+            relevance: relevanceScore >= 8 ? 'high' : 'medium',
+            canonical, titleKey, snippetKey
+          });
+        }
+        continue;
+      }
       matches.push({
         title,
         url: url.href,
@@ -125,16 +182,17 @@ function normalizeResults(items, query, intent, bookTitle) {
         ...(item.publishedAt ? { publishedAt: plainText(item.publishedAt).slice(0, 80) } : {}),
         relevanceScore,
         relevance: relevanceScore >= 8 ? 'high' : 'medium',
-        _canonical: canonical
+        canonical, titleKey, snippetKey, typeWeight, freshness
       });
     } catch {}
   }
   const unique = new Map();
   for (const result of matches) {
-    const existing = unique.get(result._canonical);
-    if (!existing || result.relevanceScore > existing.relevanceScore) unique.set(result._canonical, result);
+    const existing = unique.get(result.canonical);
+    if (!existing || result.relevanceScore > existing.relevanceScore) unique.set(result.canonical, result);
   }
-  return [...unique.values()].sort((a, b) => b.relevanceScore - a.relevanceScore).slice(0, 8).map(({ _canonical, ...source }) => source);
+  return [...unique.values()].sort((a, b) => b.relevanceScore - a.relevanceScore).slice(0, 8)
+    .map(({ canonical, titleKey, snippetKey, typeWeight, freshness, ...source }) => source);
 }
 
 function errorText(error) {
@@ -146,10 +204,10 @@ function errorText(error) {
 async function fetchBraveContext(query, mode, requestSignal, fetchImpl, attempts) {
   const apiKey = String(process.env.BRAVE_SEARCH_API_KEY || '').trim();
   if (!apiKey) return [];
+  const locale = searchLocale(query);
   const params = new URLSearchParams({
     q: String(query || '').slice(0, 600),
-    country: 'us',
-    search_lang: 'en',
+    ...locale,
     maximum_number_of_urls: mode === 'deep' ? '12' : '8',
     maximum_number_of_tokens: mode === 'deep' ? '16384' : '8192',
     context_threshold_mode: 'balanced',
