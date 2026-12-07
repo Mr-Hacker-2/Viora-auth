@@ -259,12 +259,15 @@ export function createResearchService({
       check();
       /* 2-4. search the web, one question at a time, collecting titles, URLs, publishers and dates */
       await step('searching', 'Searching the web');
+      const searchOutcomes = [];
       for (const q of job.questions) {
         check();
         if (q.searched) continue;
         job.activity = `Searching: ${q.text.slice(0, 120)}`; await saveJob(job);
         try {
           const result = await search(`${job.topic} ${q.text}`.slice(0, 480), 'deep', signal);
+          searchOutcomes.push(result.status?.outcome || 'unknown');
+          if (result.status?.outcome !== 'sources_retrieved') log.warn?.('[research] search', result.status?.outcome, (result.status?.providerErrors || []).join('; ').slice(0, 300) || 'no provider error');
           for (const s of result.sources || []) addSource(job, s, q.text);
           if (result.status?.outcome === 'failed') job.warnings.push(`Search provider unavailable for "${q.text.slice(0, 60)}": ${String(result.status.error || '').slice(0, 120)}`);
         } catch (error) {
@@ -275,7 +278,12 @@ export function createResearchService({
         job.progress.sourcesDiscovered = job.sources.length;
         await saveJob(job);
       }
-      if (!job.sources.some(s => !s.removed)) throw new ResearchError(502, 'no_sources', 'No sources could be found. The search providers may be unavailable. Nothing was fabricated; try again later.');
+      if (!job.sources.some(s => !s.removed)) {
+        const reason = searchOutcomes.length && searchOutcomes.every(o => o === 'no_relevant_sources')
+          ? 'The search providers responded, but none of their results matched the question closely enough.'
+          : 'The search providers may be unavailable.' + (job.warnings.length ? ' Last problem: ' + job.warnings[job.warnings.length - 1] : '');
+        throw new ResearchError(502, 'no_sources', `No sources could be found. ${reason} Nothing was fabricated; try again later.`);
+      }
       /* 5-6. open and analyze pages, extracting evidence that is verified against the page text */
       await step('reading', 'Reading and analyzing sources');
       await readSources(job, signal, deadline);

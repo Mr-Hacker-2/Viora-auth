@@ -108,7 +108,7 @@ test('if every model returns a short answer, no rewrite text is exposed as compl
   const draft = Array.from({ length: 1119 }, (_, i) => 'draft' + i).join(' ');
   const result = await humanize(ctx.base, draft);
   const events = [...result.text.matchAll(/^data: (\{.*\})$/gm)].map(match => JSON.parse(match[1]));
-  assert.deepEqual(ctx.calls, [FIRST_MODEL, 'moonshotai/kimi-k3', 'z-ai/glm-5.3', 'deepseek-ai/deepseek-v4.1-flash']);
+  assert.deepEqual(ctx.calls, [FIRST_MODEL, 'moonshotai/kimi-k3', 'z-ai/glm-5.3']);
   assert.ok(events.some(event => event.viora_incomplete));
   assert.equal(events.flatMap(event => event.choices?.[0]?.delta?.content || '').join(''), '');
   assert.match(result.text, /data: \[DONE\]/);
