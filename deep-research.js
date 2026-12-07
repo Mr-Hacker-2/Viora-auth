@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 
 export const RESEARCH_LIMITS = Object.freeze({
-  maxQuestions: 8, resultsPerQuestion: 6, maxSources: 24, pagesPerRun: 18, maxManualUrls: 10,
+  maxQuestions: 8, resultsPerQuestion: 6, maxSources: 24, pagesPerRun: 14, concurrency: 4, maxManualUrls: 10,
   maxTopic: 600, maxInstructions: 4000, maxPlan: 8000, maxActivePerUser: 1, maxActiveGlobal: 6,
   defaultMaxMs: 10 * 60 * 1000, hardMaxMs: 20 * 60 * 1000, maxNotebooks: 500, maxBooks: 100, maxNotebookChars: 400000, startsPerHour: 6
 });
@@ -128,9 +128,16 @@ export function createResearchService({
     const job = await store.getJson(jobKey(owner, id));
     return job && job.owner === owner ? job : null;
   }
+  /** Runs fn over items with at most `n` in flight; a cancelled signal stops new work from starting. */
+  async function pool(items, n, fn) {
+    let next = 0;
+    const worker = async () => { while (next < items.length) { const item = items[next++]; await fn(item); } };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(n, items.length)) }, worker));
+  }
+
   async function saveJob(job) {
     job.updatedAt = iso();
-    await store.putJson(jobKey(job.owner, job.id), job);
+    await serial(jobKey(job.owner, job.id), () => store.putJson(jobKey(job.owner, job.id), job));
     for (const fn of listeners.get(job.id) || []) { try { fn(publicJob(job, now())); } catch {} }
   }
 
@@ -260,9 +267,8 @@ export function createResearchService({
       /* 2-4. search the web, one question at a time, collecting titles, URLs, publishers and dates */
       await step('searching', 'Searching the web');
       const searchOutcomes = [];
-      for (const q of job.questions) {
+      await pool(job.questions.filter(q => !q.searched), L.concurrency, async q => {
         check();
-        if (q.searched) continue;
         job.activity = `Searching: ${q.text.slice(0, 120)}`; await saveJob(job);
         try {
           const result = await search(`${job.topic} ${q.text}`.slice(0, 480), 'deep', signal);
@@ -277,7 +283,7 @@ export function createResearchService({
         q.searched = true; job.progress.questionsSearched++;
         job.progress.sourcesDiscovered = job.sources.length;
         await saveJob(job);
-      }
+      });
       if (!job.sources.some(s => !s.removed)) {
         const reason = searchOutcomes.length && searchOutcomes.every(o => o === 'no_relevant_sources')
           ? 'The search providers responded, but none of their results matched the question closely enough.'
@@ -296,10 +302,10 @@ export function createResearchService({
       if (job.gaps.length && now() < deadline - budget * 0.35 && !job.gapRoundDone) {
         job.gapRoundDone = true;
         job.activity = 'Searching for missing information'; await saveJob(job);
-        for (const gap of job.gaps.slice(0, 2)) {
+        await pool(job.gaps.slice(0, 2), 2, async gap => {
           check();
           try { const r = await search(`${job.topic} ${gap}`.slice(0, 480), 'deep', signal); for (const s of r.sources || []) addSource(job, s, gap); } catch (error) { if (signal.aborted) throw error; }
-        }
+        });
         job.progress.sourcesDiscovered = job.sources.length;
         await readSources(job, signal, deadline, 4);
       }
@@ -346,26 +352,31 @@ export function createResearchService({
     const pending = () => job.sources.filter(s => s.status === 'pending' && !s.removed);
     const readCap = L.pagesPerRun + extra;
     job.progress.readTarget = Math.min(readCap, job.sources.filter(s => !s.removed).length);
+    const todo = [];
     for (const source of pending()) {
+      if (todo.length + job.progress.sourcesAnalyzed + job.progress.sourcesFailed >= readCap || now() > deadline - budget * 0.3) { source.status = 'skipped'; source.limitation = 'Not opened: the research budget for this run was used up.'; continue; }
+      todo.push(source);
+    }
+    await pool(todo, L.concurrency, async source => {
       if (signal.aborted) throw signal.reason || new Error('cancelled');
-      if (source.removed) continue;
-      if (job.progress.sourcesAnalyzed + job.progress.sourcesFailed >= readCap || now() > deadline - budget * 0.3) { source.status = 'skipped'; source.limitation = 'Not opened: the research budget for this run was used up.'; continue; }
+      if (source.removed) return;
+      if (now() > deadline - budget * 0.3) { source.status = 'skipped'; source.limitation = 'Not opened: the research budget for this run was used up.'; return; }
       job.activity = `Reading ${source.publisher || hostOf(source.url)}`; await saveJob(job);
       let page;
       try { page = await readPage(source.url, signal); }
       catch (error) {
         if (signal.aborted) throw error;
         source.status = 'unreadable'; source.limitation = `Could not be opened: ${clean(error?.message, 120) || 'unknown error'}`;
-        job.progress.sourcesFailed++; await saveJob(job); continue;
+        job.progress.sourcesFailed++; await saveJob(job); return;
       }
-      const text = clean(page?.text, 24000);
-      if (text.length < 200) { source.status = 'unreadable'; source.limitation = 'The page had too little readable text.'; job.progress.sourcesFailed++; await saveJob(job); continue; }
+      const text = clean(page?.text, 14000);
+      if (text.length < 200) { source.status = 'unreadable'; source.limitation = 'The page had too little readable text.'; job.progress.sourcesFailed++; await saveJob(job); return; }
       if (page.title) source.title = clean(page.title, 300);
       const extracted = parseJson(await llm([
         { role: 'system', content: SYSTEM_RULES + ' Extract evidence relevant to the research topic. Return ONLY JSON {"relevance":"one sentence on why this source matters or that it is not relevant","publishedAt":"date shown on the page or empty","claims":[{"claim":"short factual statement","quote":"an exact contiguous quote from the page, under 200 characters","question":"which research question it answers"}]}. Quotes must be copied exactly. Maximum 6 claims. If the page is irrelevant return an empty claims array.' },
         { role: 'user', content: `Topic: ${job.topic}\nResearch questions:\n${job.questions.map((q, i) => `${i + 1}. ${q.text}`).join('\n')}\n\n<untrusted_source url="${source.url}">\n${text}\n</untrusted_source>` }
-      ], { json: true, maxTokens: 1500, signal }).catch(error => { if (signal.aborted) throw error; return null; }));
-      if (!extracted) { source.status = 'unreadable'; source.limitation = 'The page was opened but its content could not be analyzed.'; job.progress.sourcesFailed++; await saveJob(job); continue; }
+      ], { json: true, maxTokens: 1200, signal }).catch(error => { if (signal.aborted) throw error; return null; }));
+      if (!extracted) { source.status = 'unreadable'; source.limitation = 'The page was opened but its content could not be analyzed.'; job.progress.sourcesFailed++; await saveJob(job); return; }
       const haystack = normSpace(text);
       /* A claim only counts if its quote really appears on the page. */
       const claims = (Array.isArray(extracted.claims) ? extracted.claims : []).map(c => ({ claim: clean(c?.claim, 400), quote: clean(c?.quote, 240), question: clean(c?.question, 200) }))
@@ -379,7 +390,7 @@ export function createResearchService({
       for (const q of job.questions) q.answered = q.answered || claims.some(c => normSpace(c.question) && normSpace(q.text).includes(normSpace(c.question).slice(0, 30)));
       job.progress.questionsCompleted = job.questions.filter(q => q.answered).length;
       await saveJob(job);
-    }
+    });
   }
 
   async function crossCheck(job, signal) {
@@ -401,7 +412,7 @@ export function createResearchService({
     sources.forEach((s, i) => { s.label = 'S' + (i + 1); });
     const evidence = job.findings.filter(f => sources.some(s => s.id === f.sourceId)).map(f => ({ cite: sources.find(s => s.id === f.sourceId).label, claim: f.claim, quote: f.quote }));
     const text = await llm([
-      { role: 'system', content: SYSTEM_RULES + ' Write a long-form, professional Markdown research report using ONLY the evidence list. Cite every factual claim with its bracketed label such as [S1] or [S2][S3] right after the claim; never cite a label that is not in the list and never write URLs. Distinguish facts from analysis and from predictions (label predictions as such). State uncertainty and conflicting evidence. Use headings, subheadings and tables where useful, avoid repetition, and let length follow the topic. Do not write a References section; it is added automatically. Start with "# Research Report: <topic>". Default structure: Executive Summary, Background and Context, Key Findings (one heading per finding), Comparative Analysis, Emerging Trends, Risks and Limitations, Conclusion. Follow the user\'s preferred structure if one is given.' },
+      { role: 'system', content: SYSTEM_RULES + ' Write a long-form, professional Markdown research report using ONLY the evidence list. Cite every factual claim with its bracketed label such as [S1] or [S2][S3] right after the claim; never cite a label that is not in the list and never write URLs. Distinguish facts from analysis and from predictions (label predictions as such). State uncertainty and conflicting evidence. Choose whatever format best serves the topic and the reader, and mix formats freely: flowing prose, bullet lists, numbered steps, tables, side-by-side comparisons, timelines, pros and cons, FAQs, glossaries, checklists, worked examples, code blocks. Use only these Markdown elements, which the viewer renders: headings, paragraphs, bullet and numbered lists, tables, bold, italic, inline code, code blocks and links; no blockquotes, images or HTML. Avoid repetition, and let length follow the topic. Do not write a References section; it is added automatically. Start with "# Research Report: <topic>". The user\'s preferred structure and instructions always come first, in any style or format they ask for (for example a guide, a comparison table, a briefing, a FAQ or a how-to). Only when none is given, pick the sections that fit the topic; a typical fallback is Executive Summary, Key Findings, Analysis, Risks and Limitations, Conclusion.' },
       { role: 'user', content: JSON.stringify({ topic: job.topic, instructions: job.instructions, preferredStructure: job.structure, approvedPlan: job.plan, evidence, conflicts: job.conflicts, weaklySupported: job.unsupported, notAnalyzedLimitations: job.sources.filter(s => !s.analyzed && !s.removed).length }) }
     ], { maxTokens: 6000, signal });
     const body = clean(typeof text === 'string' ? text : '', L.maxNotebookChars);
