@@ -61,6 +61,8 @@ and the answers to the 5 sign-up questions (`profile.js`). Only the fixed option
 
 The chat route accepts `researchMode: "quick" | "deep"` and an optional opaque `researchRequestId`.
 
+Set `TAVILY_API_KEY` (a private Render environment variable, server-side only) to use Tavily as a search provider; it runs alongside Brave when both are set, and the RSS providers remain the fallback.
+
 For best web coverage, configure `BRAVE_SEARCH_API_KEY` as a private Render environment variable in the
 auth service. Viora then uses Brave's LLM Context API as its primary research provider: it retrieves
 ranked public pages with pre-extracted passages, source URLs, publisher metadata, and available dates.

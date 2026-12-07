@@ -201,3 +201,37 @@ test('research context carries today\'s date and rules for "latest" questions', 
   assert.match(prompt, /"latest", "newest" or "most recent"/);
   assert.match(prompt, /Never fill that gap/);
 });
+
+test('Tavily supplies sources when TAVILY_API_KEY is configured, and failures fall back to RSS', async () => {
+  const previousKey = process.env.TAVILY_API_KEY;
+  process.env.TAVILY_API_KEY = 'tvly-test-key';
+  const query = 'Raspberry Pi 5 hardware specifications';
+  try {
+    let seen;
+    const ok = async (rawUrl, options = {}) => {
+      const url = new URL(String(rawUrl));
+      if (url.hostname === 'api.tavily.com') {
+        seen = { method: options.method, auth: options.headers.Authorization, body: JSON.parse(options.body) };
+        return new Response(JSON.stringify({ results: [{ title: 'Raspberry Pi 5 specifications', url: 'https://www.raspberrypi.com/products/raspberry-pi-5/', content: 'Raspberry Pi 5 hardware specifications: quad-core Cortex-A76 processor.', score: 0.9, published_date: '2026-11-25' }] }), { status: 200 });
+      }
+      return response(rss([]));
+    };
+    const result = await searchWeb(query, 'deep', null, ok);
+    assert.equal(result.status.outcome, 'sources_retrieved');
+    assert.equal(seen.method, 'POST');
+    assert.equal(seen.auth, 'Bearer tvly-test-key');
+    assert.equal(seen.body.search_depth, 'advanced');
+    assert.ok(result.sources.some(s => s.url.includes('raspberrypi.com/products')));
+    assert.equal(result.attempts.find(a => a.provider === 'Tavily')?.succeeded, true);
+
+    const failing = async (rawUrl) => new URL(String(rawUrl)).hostname === 'api.tavily.com'
+      ? new Response('{}', { status: 401 })
+      : response(rss([{ title: 'Raspberry Pi 5 hardware specifications', url: 'https://example.com/pi5', description: 'Raspberry Pi 5 hardware specifications overview' }]));
+    const fallback = await searchWeb(query, 'quick', null, failing);
+    assert.equal(fallback.attempts.find(a => a.provider === 'Tavily')?.error, 'HTTP 401');
+    assert.ok(fallback.sources.length >= 1);
+  } finally {
+    if (previousKey === undefined) delete process.env.TAVILY_API_KEY;
+    else process.env.TAVILY_API_KEY = previousKey;
+  }
+});
