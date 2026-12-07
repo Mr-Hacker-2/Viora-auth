@@ -320,7 +320,7 @@ test('server: sign-in is required everywhere, and a signed-in user can run the f
     const st = await s.call('/api/motion/status', { token }); assert.equal(st.status, 200); assert.equal(st.data.available, true); assert.equal(st.data.flash, true);
     const helped = await s.call('/api/motion/prompt', { method: 'POST', token, body: { mode: 'improve', prompt: 'sea mist' } });
     assert.equal(helped.status, 200); assert.match(helped.data.prompt, /slow push-in/);
-    const chat = nv.seen.find(x => x.url.endsWith('/chat/completions')); assert.equal(chat.headers.authorization, 'Bearer ' + KEY); assert.ok(['nvidia/nemotron-3.5-lightning-30b-a3b', 'deepseek-ai/deepseek-v4.1-flash', 'z-ai/glm-5.3-flash'].includes(chat.body.model), 'prompt help uses the Viora Flash model chain');
+    const chat = nv.seen.find(x => x.url.endsWith('/chat/completions')); assert.equal(chat.headers.authorization, 'Bearer ' + KEY); assert.ok(['nvidia/nemotron-3.5-lightning-30b-a3b', 'z-ai/glm-5.3-flash'].includes(chat.body.model), 'prompt help uses the Viora Flash model chain');
     const start = await s.call('/api/motion/generate', { method: 'POST', token, body: gen() }); assert.equal(start.status, 202);
     let job; for (let i = 0; i < 100; i++) { job = (await s.call('/api/motion/jobs/' + start.data.id, { token })).data; if (job.status !== 'running' && job.status !== 'queued') break; await new Promise(r => setTimeout(r, 50)); }
     assert.equal(job.status, 'done');
