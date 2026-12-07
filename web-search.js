@@ -254,6 +254,50 @@ async function fetchBraveContext(query, mode, requestSignal, fetchImpl, attempts
   }
 }
 
+async function fetchTavily(query, mode, requestSignal, fetchImpl, attempts) {
+  const apiKey = String(process.env.TAVILY_API_KEY || '').trim();
+  if (!apiKey) return [];
+  const deep = mode === 'deep';
+  const signal = requestSignal
+    ? AbortSignal.any([requestSignal, AbortSignal.timeout(30000)])
+    : AbortSignal.timeout(30000);
+  try {
+    const response = await fetchImpl('https://api.tavily.com/search', {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${apiKey}`, 'User-Agent': 'VioraResearch/2.0' },
+      body: JSON.stringify({
+        query: String(query || '').slice(0, 400),
+        search_depth: deep ? 'advanced' : 'basic',
+        max_results: deep ? 12 : 8,
+        include_answer: false,
+        include_raw_content: false
+      })
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    attempts.push({ provider: 'Tavily', succeeded: true });
+    return (Array.isArray(data?.results) ? data.results : []).map(record => {
+      const url = String(record?.url || '').trim();
+      let host = '';
+      try { host = new URL(url).hostname.replace(/^www\./, ''); } catch {}
+      const score = Number(record?.score);
+      return {
+        title: String(record?.title || '').trim(),
+        url,
+        snippet: String(record?.content || '').slice(0, 5000),
+        site: host,
+        publishedAt: record?.published_date || '',
+        relevanceScore: 10 + (Number.isFinite(score) ? Math.round(score * 10) : 0)
+      };
+    }).filter(item => item.title && item.url && item.snippet);
+  } catch (error) {
+    if (requestSignal?.aborted) throw error;
+    attempts.push({ provider: 'Tavily', succeeded: false, error: errorText(error) });
+    return [];
+  }
+}
+
 export async function searchWeb(query, mode = 'quick', requestSignal = null, fetchImpl = globalThis.fetch) {
   const limits = researchLimits(mode);
   const queries = buildResearchQueries(query, mode).slice(0, limits.queryLimit);
@@ -289,6 +333,9 @@ export async function searchWeb(query, mode = 'quick', requestSignal = null, fet
       const bookTitle = extractBookTitle(searchQuery);
       const intent = classifyIntent(searchQuery, bookTitle);
       const providers = [];
+      if (process.env.TAVILY_API_KEY) {
+        providers.push(fetchTavily(searchQuery, mode, requestSignal, fetchImpl, attempts));
+      }
       if (process.env.BRAVE_SEARCH_API_KEY) {
         providers.push(fetchBraveContext(searchQuery, mode, requestSignal, fetchImpl, attempts));
       }
