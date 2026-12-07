@@ -1,4 +1,4 @@
-import { buildResearchQueries, extractBookTitle, rankResearchSources, researchLimits, researchMode, sourceRecencyScore } from './research.js';
+import { buildResearchQueries, extractBookTitle, rankResearchSources, researchLimits, researchMode, sourceRecencyScore, sourceType } from './research.js';
 
 const PROVIDER_TIMEOUT_MS = 4500;
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
