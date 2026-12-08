@@ -19,6 +19,9 @@ import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './r
 import { createPasskeyService, passkeyIndexKey } from './passkeys.js';
 import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createMotionService } from './motion.js';
+import { createPluginService } from './plugins/service.js';
+import githubPlugin from './plugins/catalog/github.js';
+import { runPluginAgent, buildPrompt as pluginPrompt } from './plugins/agent.js';
 import { createSiteControl } from './site-control.js';
 import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
 import { createStorageAdmin } from './admin-storage.js';
@@ -1109,6 +1112,7 @@ async function handleAdmin(req, res, u) {
   const labsHandled = await handleLabsAdmin(req, res, u, actor, { b2Ready, getJson, putJson, getObject, putObject, readBody, audit: writeAdminAudit, cors, json: (response, code, data) => { json(response, code, data); return true; } });
   if (labsHandled) return;
   if (await siteControl.handleAdmin(req, res, u, actor)) return;
+  if (await plugins.handleAdmin(req, res, u, actor, { readBody, cors, audit: writeAdminAudit })) return;
   if (path === '/api/admin/storage/accounts' && req.method === 'GET') {
     return json(res, 200, { accounts: storageTester.overview(), failover: storageFailoverStatus() });
   }
@@ -2081,6 +2085,18 @@ async function chat(req, res, user) {
       ? [omni, 'meta/llama-3.2-90b-vision-instruct']
       : [...new Set(thinkPlan.chain)];
   if (b.assistant === 'humanize') return await humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig: a, thinkPlan, requestCtl, clientGone });
+  /* Connected apps (plugins): used when the message is about an app the person connected, or names one they have not (then they get a Connect button). */
+  if (LINUX_ASSISTANTS.has(b.assistant) && b.plugins !== false && !videoRequested && !audioRequested && !visionRequested) {
+    const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
+    if (typeof lastUser?.content === 'string') {
+      const available = await plugins.chatPlugins(user).catch(() => []);
+      const matched = available.filter(p => p.mod.keywords?.test(lastUser.content));
+      const wantsLinux = linuxEngine.configured && likelyNeedsLinux(lastUser.content);
+      if (matched.some(p => p.connected) || (matched.length && !wantsLinux)) {
+        return await pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, isGone: () => clientGone, temperature: 0.2, available: matched.some(p => p.connected) ? available.filter(p => p.connected || matched.includes(p)) : matched });
+      }
+    }
+  }
   /* Viora's own Linux computer: used only when the request looks like it needs one, the computer is online and not suspended. */
   if (LINUX_ASSISTANTS.has(b.assistant) && b.linux !== false && !videoRequested && !audioRequested && !visionRequested && linuxEngine.configured) {
     const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
@@ -2383,6 +2399,57 @@ const motion = createMotionService({
   flash: flashComplete, isAdmin: user => ADMIN_EMAILS.has(user.email), chargeCredits: chargeMotionCredits, refundCredits: refundMotionCredits, creditCostFor: motionCreditCost
 });
 
+/* ---------- Plugins (see plugins/service.js): per-user connected apps, executed on the server ---------- */
+const plugins = createPluginService({
+  catalog: [githubPlugin], getJson, putJson, deleteObject, listKeys, ready: b2Ready, sign, unsign, secret: TOKEN_SECRET,
+  baseUrl: BASE, siteUrl: SITE
+});
+for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { plugins.flush().finally(() => process.exit(0)); });
+
+/** Chat that may call the person's connected apps. Mirrors linuxChat: a non-streamed tool loop, then the real answer is streamed out. */
+async function pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, isGone, temperature, available }) {
+  let started = false;
+  const begin = () => { if (!started) { started = true; res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no', ...cors() }); } };
+  const emit = event => { if (isGone()) return; begin(); res.write('data: ' + JSON.stringify(event) + '\n\n'); };
+  const prompt = pluginPrompt(available);
+  let usedModel = '';
+  const callModel = async messages => {
+    let lastError = null;
+    for (const model of modelChain) {
+      if (isGone()) throw new Error('The request was cancelled.');
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 60000);
+      try {
+        const response = await fetch(`${NV}/chat/completions`, {
+          method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, messages: [{ role: 'system', content: sys + '\n\n' + prompt }, ...messages], temperature, max_tokens: 3072, stream: false }),
+          signal: AbortSignal.any([ctl.signal, requestCtl.signal])
+        });
+        if (!response.ok) { lastError = new Error('HTTP ' + response.status); continue; }
+        const text = String((await response.json())?.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
+        if (text) { usedModel = model; return text; }
+      } catch (e) { lastError = e; } finally { clearTimeout(timer); }
+    }
+    throw lastError || new Error('No model answered.');
+  };
+  let outcome;
+  try { outcome = await runPluginAgent({ service: plugins, user, plugins: available, messages: msgs, callModel, emit, aborted: isGone }); }
+  catch (error) {
+    if (isGone()) return;
+    console.warn('Plugin chat failed:', error?.message || error);
+    if (!started) return json(res, 502, { error: 'All available AI models failed or timed out. Please retry in a moment.' });
+    res.write('data: ' + JSON.stringify({ error: { message: 'The AI provider stopped answering. Any plugin results shown above are real.' } }) + '\n\n');
+    res.write('data: [DONE]\n\n'); return res.end();
+  }
+  if (isGone() || outcome.aborted) return;
+  begin();
+  if (usedModel) res.write('data: ' + JSON.stringify({ viora_meta: { model: usedModel, modelHeaderMs: 0 } }) + '\n\n');
+  const text = outcome.text || 'I ran the plugin request but could not write it up. The results are shown above.';
+  for (let i = 0; i < text.length; i += 240) res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: text.slice(i, i + 240) } }] }) + '\n\n');
+  res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
 /* ---------- Deep Research and Notebooks (see deep-research.js) ---------- */
 async function researchModel(messages, { json: wantJson = false, maxTokens = 2000, signal = null } = {}) {
   const key = process.env.NVIDIA_SEARCH_KEY || process.env.NVIDIA_API_KEY;
@@ -2565,6 +2632,7 @@ http.createServer(async (req, res) => {
       if (!user) return json(res, 401, { error: 'Please sign in to use Viora Motion.' });
       return await motion.handle(req, res, u, { user, cors });
     }
+    if (u.pathname === '/api/plugins' || u.pathname.startsWith('/api/plugins/')) return await plugins.handle(req, res, u, { userOf, cors, readBody });
     if (u.pathname === '/api/chat' || u.pathname === '/api/read') {
       const user = await userOf(req);
       if (!user) return json(res, 401, { error: 'Please sign in again.' });

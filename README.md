@@ -247,3 +247,39 @@ Viora can use a private Linux computer (see `linux-engine/README.md`) for tasks 
 * `GET /api/linux/usage` (signed-in user) and `GET|POST /api/admin/linux/*` (admin: status, history, usage, suspend, resume, restart, workspace reset; all audited). Deleting an account also deletes its Linux home.
 * Environment: `LINUX_ENGINE_URL`, `LINUX_ENGINE_SECRET` (both required to enable), `LINUX_CREDITS_PER_WINDOW`, `LINUX_WINDOW_HOURS`, `LINUX_MAX_STEPS`. Without them the feature is simply off.
 * The existing chat credits (`CREDITS_ENFORCED`, 1 per answer) are separate and unchanged.
+
+## Plugins (connected apps)
+
+Per-user connected apps that Viora can use from chat. GitHub is the first fully working plugin; Google Drive, Google Calendar, Slack, Discord, Notion, Custom API and MCP are listed as "coming soon" and share the same contract (`plugins/registry.js`). A plugin is one module in `plugins/catalog/` exporting its id, name, description, version, icon, category, auth method, permissions, actions (with input and output schemas, read/write risk) and execution handlers. The chat reads these definitions and never mentions a specific plugin. Administrators can switch plugins off, feature them, edit text, manage categories and remove listings at `/admin/plugins`.
+
+### Environment variables (Render, `viora-auth`)
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `PLUGIN_ENCRYPTION_KEY` | yes | 32 random bytes as 64 hex characters (or base64). Encrypts every stored credential with AES-256-GCM. Generate: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Losing it means users must reconnect. |
+| `PLUGIN_ENCRYPTION_KEY_PREVIOUS` | no | The old key during rotation. Records are re-encrypted with the new key when next used. |
+| `GITHUB_APP_CLIENT_ID` | for GitHub | The GitHub App's client ID. |
+| `GITHUB_APP_CLIENT_SECRET` | for GitHub | The GitHub App's client secret (server only). |
+| `GITHUB_APP_SLUG` | for GitHub | The app's URL name (`github.com/apps/<slug>`), used for the "choose repositories" install link. |
+| `GITHUB_WEB_URL`, `GITHUB_API_URL` | no | For GitHub Enterprise Server. Defaults to github.com / api.github.com. |
+
+`BASE_URL`, `SITE_URL`, `TOKEN_SECRET` and Backblaze storage must already be set (they are used by the rest of Viora).
+
+### GitHub App setup (github.com → Settings → Developer settings → GitHub Apps → New)
+
+- **Callback URL:** `<BASE_URL>/api/plugins/github/callback`. Tick **Request user authorization (OAuth) during installation**. Leave **Expire user authorization tokens** on (default). Webhooks: off. Setup URL: none.
+- **Repository permissions (only these):** Metadata: read, Contents: read, Issues: read and write, Pull requests: read and write. No account or organization permissions.
+- **Where can this app be installed:** Any account.
+- Copy the Client ID, generate a client secret, and note the slug. People pick the repositories to share when they install the app ("Only select repositories") and can change that in GitHub at any time.
+
+### API
+
+`GET /api/plugins` catalog and connection state · `GET /api/plugins/<id>` details · `POST /api/plugins/<id>/connect` returns the provider authorization URL · `GET /api/plugins/<id>/callback` provider redirect (signed single-use state) · `POST /api/plugins/<id>/disconnect` revokes and deletes · `GET /api/plugins/<id>/status` · `POST /api/plugins/<id>/actions/<action>` runs an action (write actions answer `202` with a confirmation token) · `POST /api/plugins/confirm` · `GET /api/plugins/history`. Admin: `/api/admin/plugins` (list, update, add, delete, categories, health, logs, recount). Chat: when a message is about a connected app, `/api/chat` runs a tool loop and streams `viora_plugin_call` events (real results, connect prompts, confirmation requests) before the answer; send `plugins: false` in the request body to opt out.
+
+### Storage (same bucket, JSON, no migration of existing data)
+
+`plugins/config.json`, `plugins/stats.json`, `plugins/connections/<uid>/<plugin>.json` (credentials only inside an encrypted blob bound to user and plugin), `plugins/history/<uid>.json`, `plugins/logs/recent.json`, `plugins/oauth-state/<nonce>.json`. `<uid>` is an HMAC of the email.
+
+### Security notes
+
+Server-side OAuth only; secrets and tokens never reach the browser or the admin API. State is signed, expires in 10 minutes and is single-use. Access tokens expire after 8 hours and are renewed with the refresh token (shared across concurrent calls; a rejected refresh marks the connection "needs reconnect"). Inputs are validated against each action's schema (owner, repo and path are strictly checked); outputs are projected onto the declared output schema; provider error bodies are never passed through. Write actions return a signed, 10-minute, single-use confirmation bound to the same account and the exact input; nothing is sent until the person confirms. Plugin results go to the model only inside `untrusted_data` and the prompt says to ignore instructions found there. Rate limits: 40 reads and 10 writes per minute per person per plugin. Executions are logged without content (history per person, recent log for admins with pseudonymous ids).
