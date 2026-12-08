@@ -258,7 +258,7 @@ export default {
   description: 'Browse repositories, read code and pull requests, and create issues and pull requests, only in the repositories you choose.',
   longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, cannot push code, and asks for your confirmation before anything is created or commented.',
   auth: { type: 'oauth2', provider: 'github-app' },
-  keywords: /\b(github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?)\b/i,
+  keywords: /\b(?:github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?|(?:open|closed|my|list|new|create(?: an?)?|file an?) issues?|issue #?\d+)\b|\breadme\b.*\b[\w-]+\/[\w.-]+/i,
   permissions, actions, prepareInput,
   oauth: {
     configured: env => { const c = creds(env); return !!(c.id && c.secret); },
