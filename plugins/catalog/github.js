@@ -1,0 +1,308 @@
+/* GitHub, as a GitHub App (user-to-server tokens).
+   Why a GitHub App: its permissions are fixed on the app, the person picks which repositories to install it on ("Only select repositories"),
+   user tokens expire after 8 hours and are renewed with a refresh token, and a token can never reach a repository the app is not installed on.
+   Permissions to give the app (nothing else): Metadata: read, Contents: read, Issues: read & write, Pull requests: read & write.
+   Do NOT enable "Expire user authorization tokens" off, and enable "Request user authorization (OAuth) during installation". */
+import { PluginError } from '../errors.js';
+
+const OWNER = '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$';
+const REPO = '^(?![.]{1,2}$)[A-Za-z0-9._-]{1,100}$';
+const repoProps = {
+  owner: { type: 'string', pattern: OWNER, description: 'Account or organization that owns the repository' },
+  repo: { type: 'string', pattern: REPO, description: 'Repository name without the owner' }
+};
+const repoRequired = ['owner', 'repo'];
+const text = (max, description = '') => ({ type: 'string', maxLength: max, description });
+const SAFE_PATH = /^[^\\\u0000]{0,300}$/;
+
+export const urls = (env = process.env) => ({
+  web: String(env.GITHUB_WEB_URL || 'https://github.com').replace(/\/$/, ''),
+  api: String(env.GITHUB_API_URL || 'https://api.github.com').replace(/\/$/, '')
+});
+const creds = (env = process.env) => ({ id: String(env.GITHUB_APP_CLIENT_ID || '').trim(), secret: String(env.GITHUB_APP_CLIENT_SECRET || '').trim(), slug: String(env.GITHUB_APP_SLUG || '').trim() });
+const clip = (value, n) => { const s = String(value ?? ''); return s.length > n ? s.slice(0, n) + '…' : s; };
+const cleanPath = value => {
+  const p = String(value || '').replace(/^\/+|\/+$/g, '');
+  if (!SAFE_PATH.test(p) || p.split('/').some(seg => seg === '..' || seg === '.')) throw new PluginError('invalid_input', 'That file path is not allowed.', 400);
+  return p.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+};
+const repoPath = i => `/repos/${encodeURIComponent(i.owner)}/${encodeURIComponent(i.repo)}`;
+const user = u => u ? { login: u.login, url: u.html_url } : null;
+
+/** GitHub answers are mapped to our own error codes; the model and the person only ever see these, never raw response bodies. */
+function mapError(status, headers, body, what) {
+  const message = clip(body?.message || '', 160);
+  if (status === 401) return new PluginError('reauthorization_required', 'GitHub rejected the saved authorization. Reconnect GitHub to continue.', 401);
+  if (status === 403 && (headers.get('x-ratelimit-remaining') === '0' || /rate limit|abuse/i.test(message))) return new PluginError('provider_rate_limited', 'GitHub is rate limiting Viora right now. Try again in a few minutes.', 429);
+  if (status === 403) return new PluginError('missing_permission', `GitHub says Viora does not have permission to ${what}. Check the app permissions and the repositories you shared with Viora.`, 403);
+  if (status === 404) return new PluginError('not_found', `GitHub could not find that, or you did not share it with Viora. Viora only sees repositories you selected when installing the app.`, 404);
+  if (status === 409) return new PluginError('conflict', `GitHub could not complete that (${message || 'conflict'}).`, 409);
+  if (status === 422) return new PluginError('invalid_request', `GitHub rejected the request: ${message || 'validation failed'}.`, 422);
+  if (status >= 500) return new PluginError('provider_unavailable', 'GitHub is having trouble right now. Try again shortly.', 502);
+  return new PluginError('provider_error', `GitHub answered with an unexpected error (HTTP ${status}).`, 502);
+}
+
+/** One authenticated GitHub call. A 401 triggers exactly one refresh-and-retry through ctx.refresh(). */
+async function gh(ctx, path, { method = 'GET', query, body, what = 'do that' } = {}) {
+  const { api } = urls(ctx.env);
+  const url = new URL(api + path);
+  for (const [k, v] of Object.entries(query || {})) if (v !== undefined && v !== '') url.searchParams.set(k, String(v));
+  const send = async token => {
+    try {
+      return await ctx.fetch(url, {
+        method, signal: AbortSignal.timeout(15000),
+        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', Authorization: `Bearer ${token}`, 'User-Agent': 'Viora-Plugins/1.0', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {})
+      });
+    } catch (error) { throw new PluginError('network_error', error?.name === 'TimeoutError' ? 'GitHub did not answer in time.' : 'Could not reach GitHub.', 502); }
+  };
+  let response = await send(await ctx.token());
+  if (response.status === 401) { const fresh = await ctx.refresh(); if (fresh) response = await send(fresh); }
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw mapError(response.status, response.headers, data, what);
+  return data;
+}
+
+const repoSummary = r => ({ full_name: r.full_name, private: !!r.private, description: clip(r.description, 200), language: r.language || '', default_branch: r.default_branch, stars: r.stargazers_count ?? 0, open_issues: r.open_issues_count ?? 0, updated_at: r.pushed_at || r.updated_at || '', url: r.html_url });
+const repoOut = { type: 'object', properties: { full_name: { type: 'string' }, private: { type: 'boolean' }, description: { type: 'string' }, language: { type: 'string' }, default_branch: { type: 'string' }, stars: { type: 'integer' }, open_issues: { type: 'integer' }, updated_at: { type: 'string' }, url: { type: 'string' } } };
+const personOut = { type: 'object', properties: { login: { type: 'string' }, url: { type: 'string' } } };
+const issueOut = { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, state: { type: 'string' }, author: personOut, labels: { type: 'array', items: { type: 'string' } }, comments: { type: 'integer' }, created_at: { type: 'string' }, updated_at: { type: 'string' }, url: { type: 'string' }, body: { type: 'string' } } };
+const issueSummary = (i, withBody = false) => ({ number: i.number, title: clip(i.title, 200), state: i.state, author: user(i.user), labels: (i.labels || []).map(l => typeof l === 'string' ? l : l.name).slice(0, 10), comments: i.comments ?? 0, created_at: i.created_at, updated_at: i.updated_at, url: i.html_url, ...(withBody ? { body: clip(i.body, 4000) } : {}) });
+const prOut = { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, state: { type: 'string' }, draft: { type: 'boolean' }, merged: { type: 'boolean' }, author: personOut, head: { type: 'string' }, base: { type: 'string' }, additions: { type: 'integer' }, deletions: { type: 'integer' }, changed_files: { type: 'integer' }, commits: { type: 'integer' }, comments: { type: 'integer' }, created_at: { type: 'string' }, updated_at: { type: 'string' }, url: { type: 'string' }, body: { type: 'string' } } };
+const prSummary = (p, withBody = false) => ({ number: p.number, title: clip(p.title, 200), state: p.state, draft: !!p.draft, merged: !!p.merged, author: user(p.user), head: p.head?.label || p.head?.ref || '', base: p.base?.ref || '', additions: p.additions, deletions: p.deletions, changed_files: p.changed_files, commits: p.commits, comments: (p.comments ?? 0) + (p.review_comments ?? 0), created_at: p.created_at, updated_at: p.updated_at, url: p.html_url, ...(withBody ? { body: clip(p.body, 4000) } : {}) });
+const limitProp = (max, def) => ({ type: 'integer', minimum: 1, maximum: max, default: def });
+
+export const permissions = [
+  { id: 'metadata', label: 'Repository metadata', description: 'See repository names, descriptions and settings for the repositories you choose.', access: 'read' },
+  { id: 'contents', label: 'Read code', description: 'Browse and read files and commits in the repositories you choose. Viora cannot change your code.', access: 'read' },
+  { id: 'issues', label: 'Issues (read and write)', description: 'List issues, create issues and add comments. Writes always ask you first.', access: 'write' },
+  { id: 'pull_requests', label: 'Pull requests (read and write)', description: 'Read and summarize pull requests, and open one when you confirm.', access: 'write' }
+];
+
+export const actions = [
+  {
+    id: 'list_repositories', title: 'List repositories', risk: 'read', description: 'List the repositories you shared with Viora (optionally filtered by a search text).',
+    input: { type: 'object', additionalProperties: false, properties: { query: text(100, 'Only repositories whose name or description contains this'), limit: limitProp(100, 30) } },
+    output: { type: 'object', properties: { total: { type: 'integer' }, repositories: { type: 'array', items: repoOut }, needs_install: { type: 'boolean' }, install_url: { type: 'string' }, note: { type: 'string' } } },
+    async execute(ctx, input) {
+      const installs = await gh(ctx, '/user/installations', { query: { per_page: 100 }, what: 'list installations' });
+      const list = installs?.installations || [];
+      const { web } = urls(ctx.env);
+      if (!list.length) return { total: 0, repositories: [], needs_install: true, install_url: creds(ctx.env).slug ? `${web}/apps/${creds(ctx.env).slug}/installations/new` : '', note: 'The Viora GitHub app is not installed on any account yet. Install it and choose which repositories to share.' };
+      const repos = [];
+      for (const inst of list.slice(0, 10)) {
+        for (let page = 1; page <= 3; page++) {
+          const data = await gh(ctx, `/user/installations/${inst.id}/repositories`, { query: { per_page: 100, page }, what: 'list repositories' });
+          const batch = data?.repositories || [];
+          repos.push(...batch);
+          if (batch.length < 100) break;
+        }
+      }
+      const q = String(input.query || '').toLowerCase();
+      const filtered = repos.filter(r => !q || `${r.full_name} ${r.description || ''}`.toLowerCase().includes(q));
+      filtered.sort((a, b) => String(b.pushed_at || '').localeCompare(String(a.pushed_at || '')));
+      return { total: filtered.length, repositories: filtered.slice(0, input.limit).map(repoSummary) };
+    }
+  },
+  {
+    id: 'get_repository', title: 'View repository information', risk: 'read', description: 'Show details about one repository: description, language, default branch, counts and topics.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: repoProps },
+    output: { type: 'object', properties: { ...repoOut.properties, topics: { type: 'array', items: { type: 'string' } }, license: { type: 'string' }, forks: { type: 'integer' }, created_at: { type: 'string' } } },
+    async execute(ctx, input) {
+      const r = await gh(ctx, repoPath(input), { what: 'view this repository' });
+      return { ...repoSummary(r), topics: (r.topics || []).slice(0, 20), license: r.license?.spdx_id || '', forks: r.forks_count ?? 0, created_at: r.created_at };
+    }
+  },
+  {
+    id: 'list_files', title: 'Browse repository files', risk: 'read', description: 'List the files and folders at a path in a repository (empty path is the top level).',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, path: text(300, 'Folder path, empty for the top level'), ref: text(200, 'Branch, tag or commit; default branch if empty') } },
+    output: { type: 'object', properties: { path: { type: 'string' }, entries: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, path: { type: 'string' }, type: { type: 'string' }, size: { type: 'integer' } } } } } },
+    async execute(ctx, input) {
+      const p = cleanPath(input.path);
+      const data = await gh(ctx, `${repoPath(input)}/contents${p ? '/' + p : ''}`, { query: { ref: input.ref }, what: 'browse these files' });
+      if (!Array.isArray(data)) throw new PluginError('not_a_directory', 'That path is a file. Use read file instead.', 400);
+      return { path: input.path || '', entries: data.slice(0, 200).map(e => ({ name: e.name, path: e.path, type: e.type, size: e.size ?? 0 })) };
+    }
+  },
+  {
+    id: 'read_file', title: 'Read file contents', risk: 'read', description: 'Read a text file from a repository (up to 200 KB; long files are cut and marked).',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'path'], properties: { ...repoProps, path: { type: 'string', minLength: 1, maxLength: 300 }, ref: text(200, 'Branch, tag or commit; default branch if empty') } },
+    output: { type: 'object', properties: { path: { type: 'string' }, size: { type: 'integer' }, truncated: { type: 'boolean' }, content: { type: 'string' }, url: { type: 'string' } } },
+    async execute(ctx, input) {
+      const data = await gh(ctx, `${repoPath(input)}/contents/${cleanPath(input.path)}`, { query: { ref: input.ref }, what: 'read this file' });
+      if (Array.isArray(data)) throw new PluginError('is_directory', 'That path is a folder. Use browse files instead.', 400);
+      if (data.type !== 'file' || data.encoding !== 'base64') throw new PluginError('unsupported_file', 'Viora can only read regular text files.', 400);
+      if ((data.size || 0) > 200 * 1024) throw new PluginError('file_too_large', 'That file is larger than 200 KB, so Viora will not read it.', 413);
+      const raw = Buffer.from(String(data.content || ''), 'base64');
+      if (raw.includes(0)) throw new PluginError('binary_file', 'That looks like a binary file, which Viora cannot read as text.', 415);
+      const body = raw.toString('utf8');
+      return { path: data.path, size: data.size ?? raw.length, truncated: body.length > 24000, content: body.slice(0, 24000), url: data.html_url };
+    }
+  },
+  {
+    id: 'list_commits', title: 'View commits', risk: 'read', description: 'List recent commits on a branch (or touching a path).',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, branch: text(200, 'Branch, tag or commit SHA'), path: text(300, 'Only commits that touched this path'), limit: limitProp(50, 15) } },
+    output: { type: 'object', properties: { commits: { type: 'array', items: { type: 'object', properties: { sha: { type: 'string' }, message: { type: 'string' }, author: { type: 'string' }, date: { type: 'string' }, url: { type: 'string' } } } } } },
+    async execute(ctx, input) {
+      const data = await gh(ctx, `${repoPath(input)}/commits`, { query: { sha: input.branch, path: input.path ? decodeURIComponent(cleanPath(input.path)) : '', per_page: input.limit }, what: 'view commits' });
+      return { commits: (Array.isArray(data) ? data : []).map(c => ({ sha: String(c.sha || '').slice(0, 7), message: clip(String(c.commit?.message || '').split('\n')[0], 200), author: c.author?.login || c.commit?.author?.name || '', date: c.commit?.author?.date || '', url: c.html_url })) };
+    }
+  },
+  {
+    id: 'list_issues', title: 'List issues', risk: 'read', description: 'List issues (not pull requests) in a repository.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, state: { type: 'string', enum: ['open', 'closed', 'all'], default: 'open' }, labels: text(200, 'Comma-separated label names'), limit: limitProp(50, 20) } },
+    output: { type: 'object', properties: { issues: { type: 'array', items: issueOut } } },
+    async execute(ctx, input) {
+      const data = await gh(ctx, `${repoPath(input)}/issues`, { query: { state: input.state, labels: input.labels, per_page: Math.min(100, input.limit * 2) }, what: 'list issues' });
+      return { issues: (Array.isArray(data) ? data : []).filter(i => !i.pull_request).slice(0, input.limit).map(i => issueSummary(i)) };
+    }
+  },
+  {
+    id: 'get_issue', title: 'Read an issue', risk: 'read', description: 'Read one issue, including its description and recent comments.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'number'], properties: { ...repoProps, number: { type: 'integer', minimum: 1 } } },
+    output: { type: 'object', properties: { ...issueOut.properties, recent_comments: { type: 'array', items: { type: 'object', properties: { author: { type: 'string' }, body: { type: 'string' }, created_at: { type: 'string' } } } } } },
+    async execute(ctx, input) {
+      const issue = await gh(ctx, `${repoPath(input)}/issues/${input.number}`, { what: 'read this issue' });
+      const comments = issue.comments ? await gh(ctx, `${repoPath(input)}/issues/${input.number}/comments`, { query: { per_page: 10 }, what: 'read comments' }) : [];
+      return { ...issueSummary(issue, true), recent_comments: (Array.isArray(comments) ? comments : []).map(c => ({ author: c.user?.login || '', body: clip(c.body, 1500), created_at: c.created_at })) };
+    }
+  },
+  {
+    id: 'list_pull_requests', title: 'List pull requests', risk: 'read', description: 'List pull requests in a repository.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, state: { type: 'string', enum: ['open', 'closed', 'all'], default: 'open' }, limit: limitProp(50, 20) } },
+    output: { type: 'object', properties: { pull_requests: { type: 'array', items: prOut } } },
+    async execute(ctx, input) {
+      const data = await gh(ctx, `${repoPath(input)}/pulls`, { query: { state: input.state, per_page: input.limit }, what: 'list pull requests' });
+      return { pull_requests: (Array.isArray(data) ? data : []).map(p => prSummary(p)) };
+    }
+  },
+  {
+    id: 'get_pull_request', title: 'Read a pull request', risk: 'read', description: 'Read one pull request: description, status and size.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'number'], properties: { ...repoProps, number: { type: 'integer', minimum: 1 } } },
+    output: prOut,
+    async execute(ctx, input) { return prSummary(await gh(ctx, `${repoPath(input)}/pulls/${input.number}`, { what: 'read this pull request' }), true); }
+  },
+  {
+    id: 'summarize_pull_request', title: 'Summarize a pull request', risk: 'read', description: 'Fetch a pull request with its changed files, diffs (shortened) and commit messages so it can be summarized.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'number'], properties: { ...repoProps, number: { type: 'integer', minimum: 1 } } },
+    output: { type: 'object', properties: { ...prOut.properties, files: { type: 'array', items: { type: 'object', properties: { filename: { type: 'string' }, status: { type: 'string' }, additions: { type: 'integer' }, deletions: { type: 'integer' }, patch: { type: 'string' } } } }, files_shown: { type: 'integer' }, commit_messages: { type: 'array', items: { type: 'string' } } } },
+    async execute(ctx, input) {
+      const base = `${repoPath(input)}/pulls/${input.number}`;
+      const pr = await gh(ctx, base, { what: 'read this pull request' });
+      const files = await gh(ctx, `${base}/files`, { query: { per_page: 40 }, what: 'read the changed files' });
+      const commits = await gh(ctx, `${base}/commits`, { query: { per_page: 30 }, what: 'read the commits' });
+      let budget = 14000;
+      const shown = (Array.isArray(files) ? files : []).slice(0, 40).map(f => { const patch = clip(f.patch || '', Math.min(1800, Math.max(0, budget))); budget -= patch.length; return { filename: f.filename, status: f.status, additions: f.additions, deletions: f.deletions, patch }; });
+      return { ...prSummary(pr, true), files: shown, files_shown: shown.length, commit_messages: (Array.isArray(commits) ? commits : []).map(c => clip(String(c.commit?.message || '').split('\n')[0], 160)) };
+    }
+  },
+  {
+    id: 'create_issue', title: 'Create an issue', risk: 'write', description: 'Open a new issue in a repository.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'title'], properties: { ...repoProps, title: { type: 'string', minLength: 3, maxLength: 200 }, body: text(8000), labels: { type: 'array', maxItems: 10, items: text(50) } } },
+    output: { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, url: { type: 'string' } } },
+    summarize: i => `Create issue “${clip(i.title, 100)}” in ${i.owner}/${i.repo}`,
+    async execute(ctx, input) {
+      const created = await gh(ctx, `${repoPath(input)}/issues`, { method: 'POST', body: { title: input.title, body: input.body, labels: input.labels }, what: 'create issues here' });
+      return { number: created.number, title: created.title, url: created.html_url };
+    }
+  },
+  {
+    id: 'comment_on_issue', title: 'Comment on an issue or pull request', risk: 'write', description: 'Add a comment to an issue or pull request.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'number', 'body'], properties: { ...repoProps, number: { type: 'integer', minimum: 1 }, body: { type: 'string', minLength: 1, maxLength: 8000 } } },
+    output: { type: 'object', properties: { url: { type: 'string' }, number: { type: 'integer' } } },
+    summarize: i => `Comment on #${i.number} in ${i.owner}/${i.repo}: “${clip(i.body, 140)}”`,
+    async execute(ctx, input) {
+      const c = await gh(ctx, `${repoPath(input)}/issues/${input.number}/comments`, { method: 'POST', body: { body: input.body }, what: 'comment here' });
+      return { url: c.html_url, number: input.number };
+    }
+  },
+  {
+    id: 'create_pull_request', title: 'Open a pull request', risk: 'write', description: 'Open a pull request from an existing branch. Viora does not push code, so the branch must already exist on GitHub.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'title', 'head', 'base'], properties: { ...repoProps, title: { type: 'string', minLength: 3, maxLength: 200 }, head: text(200, 'Branch with the changes (or owner:branch)'), base: text(200, 'Branch to merge into'), body: text(8000), draft: { type: 'boolean' } } },
+    output: { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, url: { type: 'string' }, draft: { type: 'boolean' } } },
+    summarize: i => `Open ${i.draft ? 'draft ' : ''}pull request “${clip(i.title, 100)}” in ${i.owner}/${i.repo}: ${i.head} → ${i.base}`,
+    async execute(ctx, input) {
+      const pr = await gh(ctx, `${repoPath(input)}/pulls`, { method: 'POST', body: { title: input.title, head: input.head, base: input.base, body: input.body, draft: input.draft }, what: 'open pull requests here' });
+      return { number: pr.number, title: pr.title, url: pr.html_url, draft: !!pr.draft };
+    }
+  }
+];
+
+/** Models often write "owner/repo" in one field; accept it, then validation applies as usual. */
+export function prepareInput(input) {
+  const out = { ...(input || {}) };
+  if (typeof out.repo === 'string' && out.repo.includes('/')) { const [o, r] = out.repo.split('/'); if (!out.owner) out.owner = o; out.repo = r; }
+  if (typeof out.repository === 'string' && out.repository.includes('/') && !out.repo) { const [o, r] = out.repository.split('/'); out.owner ||= o; out.repo = r; delete out.repository; }
+  if (typeof out.number === 'string' && /^#?\d+$/.test(out.number)) out.number = Number(out.number.replace('#', ''));
+  return out;
+}
+
+async function tokenRequest(env, fetchImpl, params, now = Date.now) {
+  const { web } = urls(env), c = creds(env);
+  let response;
+  try {
+    response = await fetchImpl(`${web}/login/oauth/access_token`, { method: 'POST', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'Viora-Plugins/1.0' }, body: JSON.stringify({ client_id: c.id, client_secret: c.secret, ...params }) });
+  } catch { throw new PluginError('network_error', 'Could not reach GitHub to complete authorization.', 502); }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || data.error || !data.access_token) {
+    const code = data?.error;
+    const refreshFailed = code === 'bad_refresh_token' || code === 'bad_verification_code' || code === 'incorrect_client_credentials';
+    throw new PluginError(code === 'bad_refresh_token' ? 'reauthorization_required' : code === 'incorrect_client_credentials' ? 'plugin_misconfigured' : 'authorization_failed', code === 'bad_refresh_token' ? 'The GitHub authorization expired. Reconnect GitHub.' : code === 'incorrect_client_credentials' ? 'The GitHub app credentials on the server are wrong.' : 'GitHub did not approve the authorization. Try connecting again.', refreshFailed ? 401 : 502);
+  }
+  const at = now();
+  return { accessToken: data.access_token, refreshToken: data.refresh_token || '', expiresAt: data.expires_in ? at + data.expires_in * 1000 : 0, refreshExpiresAt: data.refresh_token_expires_in ? at + data.refresh_token_expires_in * 1000 : 0 };
+}
+
+export default {
+  id: 'github', name: 'GitHub', version: '1.0.0', icon: 'github', category: 'developer', availability: 'available', homepage: 'https://github.com',
+  description: 'Browse repositories, read code and pull requests, and create issues and pull requests, only in the repositories you choose.',
+  longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, cannot push code, and asks for your confirmation before anything is created or commented.',
+  auth: { type: 'oauth2', provider: 'github-app' },
+  keywords: /\b(github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?)\b/i,
+  permissions, actions, prepareInput,
+  oauth: {
+    configured: env => { const c = creds(env); return !!(c.id && c.secret); },
+    authorizeUrl({ env, state, redirectUri }) {
+      const { web } = urls(env);
+      return `${web}/login/oauth/authorize?${new URLSearchParams({ client_id: creds(env).id, redirect_uri: redirectUri, state })}`;
+    },
+    async exchange({ env, fetchImpl, code, redirectUri, now }) {
+      const credentials = await tokenRequest(env, fetchImpl, { code, redirect_uri: redirectUri }, now);
+      const { api } = urls(env);
+      const response = await fetchImpl(`${api}/user`, { signal: AbortSignal.timeout(15000), headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${credentials.accessToken}`, 'User-Agent': 'Viora-Plugins/1.0' } }).catch(() => null);
+      const profile = response?.ok ? await response.json().catch(() => null) : null;
+      if (!profile?.login) throw new PluginError('authorization_failed', 'GitHub approved the sign-in but Viora could not read the account name.', 502);
+      return { credentials, account: { login: profile.login, id: profile.id, url: profile.html_url } };
+    },
+    refresh: ({ env, fetchImpl, credentials, now }) => tokenRequest(env, fetchImpl, { grant_type: 'refresh_token', refresh_token: credentials.refreshToken }, now),
+    async revoke({ env, fetchImpl, credentials }) {
+      const { api } = urls(env), c = creds(env);
+      const response = await fetchImpl(`${api}/applications/${encodeURIComponent(c.id)}/grant`, { method: 'DELETE', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/vnd.github+json', Authorization: 'Basic ' + Buffer.from(`${c.id}:${c.secret}`).toString('base64'), 'Content-Type': 'application/json', 'User-Agent': 'Viora-Plugins/1.0' }, body: JSON.stringify({ access_token: credentials.accessToken }) }).catch(() => null);
+      return !!response && (response.status === 204 || response.status === 404);
+    }
+  },
+  /** Connection details shown to the person (never a token). */
+  async status(ctx) {
+    const { web } = urls(ctx.env), c = creds(ctx.env);
+    const data = await gh(ctx, '/user/installations', { query: { per_page: 30 }, what: 'list installations' });
+    return {
+      installations: (data?.installations || []).map(i => ({ id: i.id, account: i.account?.login || '', repository_selection: i.repository_selection, manage_url: i.html_url || `${web}/settings/installations/${i.id}` })),
+      install_url: c.slug ? `${web}/apps/${c.slug}/installations/new` : ''
+    };
+  },
+  async health({ env, fetchImpl }) {
+    const { api } = urls(env), c = creds(env), checks = [];
+    checks.push({ name: 'Client ID and secret set', ok: !!(c.id && c.secret), detail: c.id && c.secret ? '' : 'Set GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET.' });
+    checks.push({ name: 'App slug set (install link)', ok: !!c.slug, detail: c.slug ? '' : 'Set GITHUB_APP_SLUG so people can choose repositories.' });
+    try { const r = await fetchImpl(`${api}/zen`, { signal: AbortSignal.timeout(8000), headers: { 'User-Agent': 'Viora-Plugins/1.0' } }); checks.push({ name: 'GitHub API reachable', ok: r.ok, detail: r.ok ? '' : `HTTP ${r.status}` }); }
+    catch { checks.push({ name: 'GitHub API reachable', ok: false, detail: 'The server could not reach GitHub.' }); }
+    if (c.id && c.secret) {
+      try {
+        const r = await fetchImpl(`${api}/applications/${encodeURIComponent(c.id)}/token`, { method: 'POST', signal: AbortSignal.timeout(8000), headers: { Accept: 'application/vnd.github+json', Authorization: 'Basic ' + Buffer.from(`${c.id}:${c.secret}`).toString('base64'), 'Content-Type': 'application/json', 'User-Agent': 'Viora-Plugins/1.0' }, body: JSON.stringify({ access_token: 'viora-health-check' }) });
+        const valid = r.status === 404 || r.status === 422 || r.status === 200;
+        checks.push({ name: 'Client credentials accepted by GitHub', ok: valid, detail: valid ? '' : r.status === 401 || r.status === 403 ? 'GitHub rejected the client ID/secret.' : `HTTP ${r.status}` });
+      } catch { checks.push({ name: 'Client credentials accepted by GitHub', ok: false, detail: 'Could not check.' }); }
+    }
+    return { ok: checks.every(x => x.ok), checks };
+  }
+};
