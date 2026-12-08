@@ -455,3 +455,26 @@ test('plugin contract: every built-in definition validates and exposes no handle
   assert.ok(JSON.parse(body).actions.every(a => a.input && a.output && ['read', 'write'].includes(a.risk)));
   assert.deepEqual(JSON.parse(body).permissions.map(p => p.id), ['metadata', 'contents', 'issues', 'pull_requests']);
 });
+
+test('chat routing: issue requests and follow-ups keep a connected app; unrelated chat does not', async () => {
+  const { selectPlugins } = await import('../plugins/agent.js');
+  const { default: github } = await import('../plugins/catalog/github.js');
+  const on = [{ mod: github, name: 'GitHub', connected: true }], off = [{ ...on[0], connected: false }];
+  const say = (...texts) => texts.map(content => ({ role: 'user', content }));
+  for (const text of ['list my open issues', 'read the README of octo/app', 'show issue #4']) assert.equal(selectPlugins(on, say(text)).length, 1, text);
+  assert.equal(selectPlugins(on, say('show my repos', 'summarize the second one')).length, 1);
+  assert.equal(selectPlugins(on, say('show my repos', 'a', 'b', 'c')).length, 0);
+  assert.equal(selectPlugins(on, say('I have trust issues')).length, 0);
+  assert.equal(selectPlugins(off, say('show my repos', 'thanks')).length, 0);
+  assert.equal(selectPlugins(on, say('show my repos', 'run this script'), { wantsLinux: true }).length, 0);
+});
+
+test('the post-install redirect from GitHub is not reported as an expired sign-in', async () => {
+  const { createPluginService } = await import('../plugins/service.js');
+  const { default: github } = await import('../plugins/catalog/github.js');
+  const service = createPluginService({ catalog: [github], getJson: async () => null, ready: () => false, unsign: () => null, secret: 's', env: {}, siteUrl: 'https://site.test' });
+  let location = '';
+  const res = { writeHead: (code, headers) => { location = headers.Location; }, end() {} };
+  await service.handle({ method: 'GET' }, res, new URL('https://api.test/api/plugins/github/callback?code=x&installation_id=5&setup_action=install'), {});
+  assert.equal(location, 'https://site.test/plugins/github/?installed=1');
+});

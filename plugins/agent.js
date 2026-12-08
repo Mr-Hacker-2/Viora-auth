@@ -16,6 +16,20 @@ export function parsePluginCall(text) {
 
 const brief = schema => Object.entries(schema?.properties || {}).map(([k, v]) => `${k}${(schema.required || []).includes(k) ? '' : '?'}: ${v.enum ? v.enum.join('|') : v.type}`).join(', ');
 
+/**
+ * Which plugins this chat turn is about. A follow-up ("summarize the second one") names no app, so a connected app mentioned in the
+ * two previous messages from the person stays available. An app that is not connected is offered only when the latest message names it.
+ */
+export function selectPlugins(available, messages, { wantsLinux = false } = {}) {
+  const said = messages.filter(m => m?.role === 'user' && typeof m.content === 'string').map(m => m.content);
+  const latest = said.at(-1);
+  if (latest === undefined) return [];
+  let matched = available.filter(p => p.mod.keywords?.test(latest));
+  if (!matched.length && !wantsLinux) matched = available.filter(p => p.connected && said.slice(-3, -1).some(text => p.mod.keywords?.test(text)));
+  if (matched.some(p => p.connected)) return available.filter(p => p.connected || matched.includes(p));
+  return wantsLinux ? [] : matched;
+}
+
 export function buildPrompt(plugins) {
   const lines = plugins.map(({ mod, name }) => `Plugin "${mod.id}" (${name}):\n` + mod.actions.map(a => `- ${a.id} [${a.risk}] ${a.description} input: {${brief(a.input)}}`).join('\n')).join('\n\n');
   return `The person has connected apps to Viora. You can use them right now through plugins. To use one, reply with ONLY one fenced block and nothing else:

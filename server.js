@@ -21,7 +21,7 @@ import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createMotionService } from './motion.js';
 import { createPluginService } from './plugins/service.js';
 import githubPlugin from './plugins/catalog/github.js';
-import { runPluginAgent, buildPrompt as pluginPrompt } from './plugins/agent.js';
+import { runPluginAgent, selectPlugins, buildPrompt as pluginPrompt } from './plugins/agent.js';
 import { createSiteControl } from './site-control.js';
 import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
 import { createStorageAdmin } from './admin-storage.js';
@@ -2090,11 +2090,8 @@ async function chat(req, res, user) {
     const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
     if (typeof lastUser?.content === 'string') {
       const available = await plugins.chatPlugins(user).catch(() => []);
-      const matched = available.filter(p => p.mod.keywords?.test(lastUser.content));
-      const wantsLinux = linuxEngine.configured && likelyNeedsLinux(lastUser.content);
-      if (matched.some(p => p.connected) || (matched.length && !wantsLinux)) {
-        return await pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, isGone: () => clientGone, temperature: 0.2, available: matched.some(p => p.connected) ? available.filter(p => p.connected || matched.includes(p)) : matched });
-      }
+      const wanted = selectPlugins(available, msgs, { wantsLinux: linuxEngine.configured && likelyNeedsLinux(lastUser.content) });
+      if (wanted.length) return await pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, isGone: () => clientGone, temperature: 0.2, available: wanted });
     }
   }
   /* Viora's own Linux computer: used only when the request looks like it needs one, the computer is online and not suspended. */

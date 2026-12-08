@@ -248,9 +248,11 @@ export function createPluginService({
   }
 
   /** Browser redirect from the provider. Identity comes only from the signed, single-use state; a missing or reused state is refused. */
-  async function finishConnect({ pluginId, code, state, error }) {
+  async function finishConnect({ pluginId, code, state, error, installationId }) {
     const back = (query) => `${siteUrl || ''}/plugins/${encodeURIComponent(pluginId)}/?${new URLSearchParams(query)}`;
     const mod = (await findPlugin(pluginId))?.mod;
+    // Installing the app from its install link redirects here without our state. Nothing is exchanged or saved; just send the person back.
+    if (mod && !state && installationId) return back({ installed: '1' });
     const s = unsign(state);
     if (!mod || !s || s.t !== 'pstate' || s.p !== pluginId) return back({ error: 'invalid_state' });
     let stored = null;
@@ -324,7 +326,7 @@ export function createPluginService({
     const [, , a, b, c] = parts;
     try {
       if (req.method === 'GET' && b === 'callback' && a) {
-        const location = await finishConnect({ pluginId: a, code: u.searchParams.get('code'), state: u.searchParams.get('state'), error: u.searchParams.get('error') });
+        const location = await finishConnect({ pluginId: a, code: u.searchParams.get('code'), state: u.searchParams.get('state'), error: u.searchParams.get('error'), installationId: u.searchParams.get('installation_id') });
         res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }); return res.end();
       }
       const user = await userOf(req);
