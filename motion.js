@@ -101,7 +101,7 @@ export function parseImage(input, maxBytes) {
 export function mapProviderStatus(status, text = '') {
   const snippet = String(text).slice(0, 2000);
   if (status === 401 || status === 403) return new MotionError('provider_auth', 'Video generation is not available right now. The Viora team has been notified.', { status: 503 });
-  if (status === 404) return new MotionError('provider_unavailable', 'NVIDIA’s video model could not be reached right now. Try again later.', { status: 503 });
+  if (status === 404) return new MotionError('provider_unavailable', 'NVIDIA did not find the Cosmos3 Nano endpoint. Check the endpoint URL and confirm your NVIDIA account has Public API Endpoints access enabled.', { status: 503 });
   if (status === 413) return new MotionError('image_too_large', 'NVIDIA could not accept an image that large. Try a smaller one.', { status: 413 });
   if (status === 422) {
     if (SAFETY_WORDS.test(snippet)) return new MotionError('rejected_by_safety', 'NVIDIA’s safety screening declined this image or prompt. Try a different image or describe the motion another way.', { status: 422, refund: false });
