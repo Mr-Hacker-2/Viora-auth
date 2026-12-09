@@ -2,7 +2,7 @@
    lets the model choose one action at a time, runs it through the service, and shows the person the real results.
    Guarantees: the model never sees a result that was not returned by the service, a write action never runs without the person's
    confirmation, and if the last call failed the reply says so in words the server wrote, whatever the model concluded. */
-export const MAX_STEPS = 10;
+export const MAX_STEPS = 16; // finding, reading and then changing code takes several calls
 const BLOCK = /```viora-plugin[^\S\n]*\n?([\s\S]*?)```/i;
 
 const LINE_BLOCK = /```viora-plugin[^\S\n]*\n([\s\S]*?)\n[^\S\n]*```/i;
@@ -61,7 +61,7 @@ export function buildPrompt(plugins) {
 \`\`\`
 Available plugins and actions:
 ${lines}
-
+${plugins.map(p => p.mod.guide ? `\n${p.mod.guide}\n` : '').join('')}
 After each call you receive a message beginning [viora-plugin-result] with the real result as JSON ({"ok":true,"data":...} or {"ok":false,"error":...}). Then make another call or give your final answer in normal prose (no block).
 Rules:
 - Use a plugin whenever the request is about the person's own connected data. Never invent repositories, files, issues or results, and never answer such a request from memory.
