@@ -1,7 +1,7 @@
 /* GitHub, as a GitHub App (user-to-server tokens).
    Why a GitHub App: its permissions are fixed on the app, the person picks which repositories to install it on ("Only select repositories"),
    user tokens expire after 8 hours and are renewed with a refresh token, and a token can never reach a repository the app is not installed on.
-   Permissions to give the app (nothing else): Metadata: read, Contents: read, Issues: read & write, Pull requests: read & write.
+   Permissions to give the app (nothing else): Metadata: read, Contents: read & write, Repository creation: read & write, Issues: read & write, Pull requests: read & write.
    Do NOT enable "Expire user authorization tokens" off, and enable "Request user authorization (OAuth) during installation". */
 import { PluginError } from '../errors.js';
 
@@ -72,10 +72,59 @@ const prOut = { type: 'object', properties: { number: { type: 'integer' }, title
 const prSummary = (p, withBody = false) => ({ number: p.number, title: clip(p.title, 200), state: p.state, draft: !!p.draft, merged: !!p.merged, author: user(p.user), head: p.head?.label || p.head?.ref || '', base: p.base?.ref || '', additions: p.additions, deletions: p.deletions, changed_files: p.changed_files, commits: p.commits, comments: (p.comments ?? 0) + (p.review_comments ?? 0), created_at: p.created_at, updated_at: p.updated_at, url: p.html_url, ...(withBody ? { body: clip(p.body, 4000) } : {}) });
 const limitProp = (max, def) => ({ type: 'integer', minimum: 1, maximum: max, default: def });
 
+const BRANCH = '^(?![-/])(?!.*(?:\\.\\.|//))[A-Za-z0-9._/-]{1,100}(?<![/.])$';
+const MAX_CHANGE_CHARS = 40000;
+const MAX_REWRITE_BYTES = 12000;
+const bad = message => new PluginError('invalid_input', message, 400);
+
+/** Everything about a change that can be checked before the person is asked to confirm it, and again before it runs. */
+function checkFiles(files) {
+  if (!files?.length) throw bad('Give at least one file to change.');
+  const seen = new Set();
+  let size = 0;
+  for (const f of files) {
+    const segments = String(f.path || '').split('/');
+    if (!SAFE_PATH.test(f.path) || /[\r\n]/.test(f.path) || segments.some(s => !s || s === '.' || s === '..' || s.toLowerCase() === '.git')) throw bad('That file path is not allowed.');
+    if (/^\.github\/workflows\//i.test(f.path)) throw bad('Viora cannot change GitHub Actions workflow files.');
+    if (seen.has(f.path)) throw bad(`${f.path} is listed twice. Put all its edits in one entry.`);
+    seen.add(f.path);
+    if ((f.content === undefined) === !f.edits?.length) throw bad(`Give either "content" or "edits" for ${f.path}.`);
+    size += (f.content || '').length + (f.edits || []).reduce((n, e) => n + e.find.length + e.replace.length, 0);
+  }
+  if (size > MAX_CHANGE_CHARS) throw bad('That change is too large for one commit. Split it into smaller commits.');
+}
+const prefixed = (mark, value) => value.split('\n').map(line => mark + line).join('\n');
+const previewFiles = files => files.map(f => f.content !== undefined
+  ? `=== ${f.path} (whole file) ===\n${f.content}`
+  : `=== ${f.path} ===\n` + f.edits.map(e => `${prefixed('- ', e.find)}\n${prefixed('+ ', e.replace)}`).join('\n\n')).join('\n\n');
+
+/** The new text of one file, worked out against the exact commit being built on. */
+async function nextContent(ctx, input, file, ref) {
+  let current = null;
+  try { current = await gh(ctx, `${repoPath(input)}/contents/${cleanPath(file.path)}`, { query: { ref }, what: 'read this file' }); }
+  catch (error) { if (error.code !== 'not_found') throw error; }
+  if (Array.isArray(current)) throw bad(`${file.path} is a folder.`);
+  if (file.content !== undefined) {
+    if (current && current.size > MAX_REWRITE_BYTES) throw bad(`${file.path} is too large to replace as a whole. Use "edits".`);
+    return file.content;
+  }
+  if (!current || current.type !== 'file' || current.encoding !== 'base64') throw bad(`${file.path} cannot be edited. It must be an existing text file under 1 MB.`);
+  const raw = Buffer.from(current.content, 'base64');
+  if (raw.includes(0)) throw bad(`${file.path} is a binary file.`);
+  let body = raw.toString('utf8');
+  for (const { find, replace } of file.edits) {
+    const parts = body.split(find);
+    if (parts.length !== 2) throw bad(`An edit to ${file.path} must match exactly one place; it matched ${parts.length - 1}. Read the file again.`);
+    body = parts.join(replace);
+  }
+  return body;
+}
+
 export const permissions = [
   { id: 'metadata', label: 'Repository metadata', description: 'See repository names, descriptions and settings for the repositories you choose.', access: 'read' },
-  { id: 'contents', label: 'Read code', description: 'Browse and read files and commits in the repositories you choose. Viora cannot change your code.', access: 'read' },
+  { id: 'contents', label: 'Code (read and write)', description: 'Browse and read files and commits, and commit to a separate branch when you confirm. Viora never commits straight to your default branch.', access: 'write' },
   { id: 'issues', label: 'Issues (read and write)', description: 'List issues, create issues and add comments. Writes always ask you first.', access: 'write' },
+  { id: 'repository_creation', label: 'Create repositories', description: 'Create a new repository when you confirm.', access: 'write' },
   { id: 'pull_requests', label: 'Pull requests (read and write)', description: 'Read and summarize pull requests, and open one when you confirm.', access: 'write' }
 ];
 
@@ -197,6 +246,53 @@ export const actions = [
     }
   },
   {
+    id: 'create_repository', title: 'Create a repository', risk: 'write', description: 'Create a new repository on the person\'s own GitHub account. It is private unless "private" is false.',
+    input: { type: 'object', additionalProperties: false, required: ['name'], properties: { name: { type: 'string', pattern: REPO }, description: text(300), private: { type: 'boolean', default: true } } },
+    output: { type: 'object', properties: { full_name: { type: 'string' }, private: { type: 'boolean' }, default_branch: { type: 'string' }, url: { type: 'string' } } },
+    summarize: i => `Create ${i.private === false ? 'PUBLIC' : 'private'} repository “${i.name}” on your GitHub account`,
+    async execute(ctx, input) {
+      const r = await gh(ctx, '/user/repos', { method: 'POST', body: { name: input.name, description: input.description, private: input.private !== false, auto_init: true }, what: 'create repositories' });
+      return { full_name: r.full_name, private: !!r.private, default_branch: r.default_branch, url: r.html_url };
+    }
+  },
+  {
+    id: 'commit_files', title: 'Commit code', risk: 'write',
+    description: 'Write code: commit changes to a new or existing branch that is NOT the default branch, and open a pull request when "pr_title" is given. "files" is a list of {"path", "content"} for new or small files, or {"path", "edits":[{"find","replace"}]} to change part of an existing file (each "find" must be exact text that occurs once).',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'branch', 'message', 'files'], properties: { ...repoProps, branch: { type: 'string', pattern: BRANCH }, message: { type: 'string', minLength: 3, maxLength: 500 },
+      files: { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, required: ['path'], properties: { path: { type: 'string', minLength: 1, maxLength: 300 }, content: { type: 'string', maxLength: MAX_CHANGE_CHARS },
+        edits: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, required: ['find', 'replace'], properties: { find: { type: 'string', minLength: 1, maxLength: 20000 }, replace: { type: 'string', maxLength: 20000 } } } } } } },
+      pr_title: { type: 'string', minLength: 3, maxLength: 200 }, pr_body: text(8000) } },
+    output: { type: 'object', properties: { branch: { type: 'string' }, commit: { type: 'string' }, files_changed: { type: 'integer' }, url: { type: 'string' }, pull_request_url: { type: 'string' }, pull_request_error: { type: 'string' } } },
+    check: i => checkFiles(i.files),
+    summarize: i => `Commit to ${i.owner}/${i.repo} on branch ${i.branch}${i.pr_title ? ' and open a pull request' : ''}: ${i.files.map(f => f.path).join(', ')}`,
+    preview: i => `${i.message}\n${i.pr_title ? `\nPull request: ${i.pr_title}\n${i.pr_body || ''}\n` : ''}\n${previewFiles(i.files)}`,
+    async execute(ctx, input) {
+      checkFiles(input.files);
+      const base = repoPath(input), what = 'write code here';
+      const { default_branch: main } = await gh(ctx, base, { what });
+      if (input.branch === main) throw bad(`Viora does not commit straight to ${main}. Use a new branch and open a pull request.`);
+      const ref = input.branch.split('/').map(encodeURIComponent).join('/');
+      let head = null;
+      try { head = await gh(ctx, `${base}/git/ref/heads/${ref}`, { what }); } catch (error) { if (error.code !== 'not_found') throw error; }
+      const from = head || await gh(ctx, `${base}/git/ref/heads/${main.split('/').map(encodeURIComponent).join('/')}`, { what });
+      const parent = from.object.sha;
+      const parentCommit = await gh(ctx, `${base}/git/commits/${parent}`, { what });
+      const tree = [];
+      for (const file of input.files) tree.push({ path: file.path, mode: '100644', type: 'blob', content: await nextContent(ctx, input, file, parent) });
+      const newTree = await gh(ctx, `${base}/git/trees`, { method: 'POST', body: { base_tree: parentCommit.tree.sha, tree }, what });
+      const commit = await gh(ctx, `${base}/git/commits`, { method: 'POST', body: { message: input.message, tree: newTree.sha, parents: [parent] }, what });
+      if (head) await gh(ctx, `${base}/git/refs/heads/${ref}`, { method: 'PATCH', body: { sha: commit.sha, force: false }, what });
+      else await gh(ctx, `${base}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${input.branch}`, sha: commit.sha }, what });
+      const out = { branch: input.branch, commit: String(commit.sha).slice(0, 7), files_changed: tree.length, url: commit.html_url };
+      if (input.pr_title) {
+        // The commit is already saved, so a pull request failure is reported beside it rather than as a failed commit.
+        try { out.pull_request_url = (await gh(ctx, `${base}/pulls`, { method: 'POST', body: { title: input.pr_title, body: input.pr_body, head: input.branch, base: main }, what: 'open pull requests here' })).html_url; }
+        catch (error) { out.pull_request_error = error.message; }
+      }
+      return out;
+    }
+  },
+  {
     id: 'create_issue', title: 'Create an issue', risk: 'write', description: 'Open a new issue in a repository.',
     input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'title'], properties: { ...repoProps, title: { type: 'string', minLength: 3, maxLength: 200 }, body: text(8000), labels: { type: 'array', maxItems: 10, items: text(50) } } },
     output: { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, url: { type: 'string' } } },
@@ -217,7 +313,7 @@ export const actions = [
     }
   },
   {
-    id: 'create_pull_request', title: 'Open a pull request', risk: 'write', description: 'Open a pull request from an existing branch. Viora does not push code, so the branch must already exist on GitHub.',
+    id: 'create_pull_request', title: 'Open a pull request', risk: 'write', description: 'Open a pull request from an existing branch. The branch must already exist on GitHub (commit_files can create it).',
     input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'title', 'head', 'base'], properties: { ...repoProps, title: { type: 'string', minLength: 3, maxLength: 200 }, head: text(200, 'Branch with the changes (or owner:branch)'), base: text(200, 'Branch to merge into'), body: text(8000), draft: { type: 'boolean' } } },
     output: { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, url: { type: 'string' }, draft: { type: 'boolean' } } },
     summarize: i => `Open ${i.draft ? 'draft ' : ''}pull request “${clip(i.title, 100)}” in ${i.owner}/${i.repo}: ${i.head} → ${i.base}`,
@@ -255,8 +351,8 @@ async function tokenRequest(env, fetchImpl, params, now = Date.now) {
 
 export default {
   id: 'github', name: 'GitHub', version: '1.0.0', icon: 'github', category: 'developer', availability: 'available', homepage: 'https://github.com',
-  description: 'Browse repositories, read code and pull requests, and create issues and pull requests, only in the repositories you choose.',
-  longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, cannot push code, and asks for your confirmation before anything is created or commented.',
+  description: 'Browse repositories, read code and pull requests, commit code to branches, and create issues and pull requests, only in the repositories you choose.',
+  longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, asks for your confirmation before anything is created, committed or commented.',
   auth: { type: 'oauth2', provider: 'github-app' },
   keywords: /\b(?:github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?|(?:open|closed|my|list|new|create(?: an?)?|file an?) issues?|issue #?\d+)\b|\breadme\b.*\b[\w-]+\/[\w.-]+/i,
   permissions, actions, prepareInput,

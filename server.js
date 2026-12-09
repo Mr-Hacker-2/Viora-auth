@@ -2414,13 +2414,16 @@ async function pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, i
     let lastError = null;
     for (const model of modelChain) {
       if (isGone()) throw new Error('The request was cancelled.');
-      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 60000);
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 120000);
       try {
-        const response = await fetch(`${NV}/chat/completions`, {
+        const ask = max_tokens => fetch(`${NV}/chat/completions`, {
           method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, messages: [{ role: 'system', content: sys + '\n\n' + prompt }, ...messages], temperature, max_tokens: 3072, stream: false }),
+          body: JSON.stringify({ model, messages: [{ role: 'system', content: sys + '\n\n' + prompt }, ...messages], temperature, max_tokens, stream: false }),
           signal: AbortSignal.any([ctl.signal, requestCtl.signal])
         });
+        // Code needs long replies; a model with a smaller limit is asked again with the old one.
+        let response = await ask(8000);
+        if (response.status === 400 || response.status === 422) response = await ask(3072);
         if (!response.ok) { lastError = new Error('HTTP ' + response.status); continue; }
         const text = String((await response.json())?.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
         if (text) { usedModel = model; return text; }
