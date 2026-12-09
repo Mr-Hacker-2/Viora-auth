@@ -30,6 +30,16 @@ test('admin password sign-in works for an owner who also has a normal Viora acco
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
   assert.equal((await fetch(`${base}/api/admin/session`, { headers })).status, 200, 'the password session is accepted by the admin API');
 
+  const checkin = await fetch(`${base}/api/admin/checkin`, { method: 'POST', headers: { ...headers, 'x-forwarded-for': '203.0.113.9' }, body: JSON.stringify({ signIn: true, location: { lat: 1, lon: 2 } }) });
+  assert.equal(checkin.status, 200);
+  const { events } = await (await fetch(`${base}/api/admin/activity`, { headers })).json();
+  assert.ok(events.some(e => e.action === 'admin_new_ip' && e.target === '203.0.113.9'), 'a new address is in the audit log');
+  assert.ok(events.some(e => e.action === 'admin_signin_location' && e.details.location.lat === 1), 'the shared location is in the audit log');
+  const from = ip => fetch(`${base}/api/admin/login`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: site, 'x-forwarded-for': ip }, body: JSON.stringify({ password: 'nope' }) });
+  for (let i = 0; i < 5; i++) await from('198.51.100.7');
+  assert.equal((await from('198.51.100.7')).status, 429);
+  assert.equal((await from('198.51.100.8')).status, 401, 'one visitor cannot use up another visitor\'s tries');
+
   const created = await fetch(`${base}/api/admin/labs/articles`, { method: 'POST', headers, body: JSON.stringify({ title: 'Hello Labs', subtitle: 'First', isNew: true, status: 'published', blocks: [{ type: 'paragraph', text: 'Body' }] }) });
   assert.equal(created.status, 201, 'an article can be created and published with that session');
   const pub = await (await fetch(`${base}/api/labs/content`)).json();
