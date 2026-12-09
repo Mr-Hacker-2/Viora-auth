@@ -343,6 +343,16 @@ export const actions = [
     output: { type: 'object', properties: { deleted: { type: 'string' } } },
     summarize: i => `PERMANENTLY DELETE the repository ${i.owner}/${i.repo}, including its code, issues and pull requests`,
     requireText: i => `${i.owner}/${i.repo}`,
+    // Checked before the person is asked to approve, so they are never asked to approve a repository that is not there.
+    async precheck(ctx, input) {
+      try { await gh(ctx, repoPath(input), { what: 'view this repository' }); }
+      catch (error) {
+        if (error.code !== 'not_found') throw error;
+        const { repositories } = await actions.find(a => a.id === 'list_repositories').execute(ctx, { limit: 100 });
+        const same = repositories.filter(r => r.full_name.split('/')[1].toLowerCase() === input.repo.toLowerCase()).map(r => r.full_name);
+        throw new PluginError('not_found', `There is no repository ${input.owner}/${input.repo} shared with Viora.${same.length ? ` Did you mean ${same.join(' or ')}?` : ''} Nothing was deleted.`, 404);
+      }
+    },
     async execute(ctx, input) {
       await gh(ctx, repoPath(input), { method: 'DELETE', what: 'delete this repository' });
       return { deleted: `${input.owner}/${input.repo}` };
