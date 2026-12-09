@@ -231,20 +231,21 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 
 ### Providers and automatic fallback
 
-Motion tries its providers in order and uses the first that produces a video. Default order: **NVIDIA Cosmos3 Nano → fal.ai (Wan) → Replicate (Wan 2.5)**. A provider is used only if its key is set, so setting just `NVIDIA_API_KEY` behaves exactly as before.
+Motion tries its providers in order and uses the first that produces a video. Default order: **xAI Grok Imagine → NVIDIA Cosmos3 Nano → fal.ai (Wan) → Replicate (Wan 2.5)**. A provider is used only if its key is set, so setting just `NVIDIA_API_KEY` behaves exactly as before.
 
 | Provider | Key (never sent to the browser) | Model / endpoint overrides |
 | --- | --- | --- |
+| xAI Grok Imagine | `XAI_VIDEO_KEY`, else `XAI_API_KEY` | `XAI_VIDEO_MODEL` (default `grok-imagine-video-1.5`), `XAI_API_BASE`. Sends `POST /v1/videos/generations` with the image as a data URL, then polls `GET /v1/videos/<id>` |
 | NVIDIA | `NVIDIA_VIDEO_KEY`, else `NVIDIA_API_KEY` | `NVIDIA_VIDEO_URL`, `NVIDIA_VIDEO_STATUS_URL` (default `https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano`) |
 | fal.ai | `FAL_VIDEO_KEY`, else `FAL_KEY` | `FAL_VIDEO_MODEL` (default `fal-ai/wan-i2v`; must accept the Wan input fields `prompt`, `image_url`, `resolution`, `aspect_ratio`, `num_frames`), `FAL_VIDEO_BASE` |
 | Replicate | `REPLICATE_VIDEO_KEY`, else `REPLICATE_API_TOKEN` | `REPLICATE_VIDEO_MODEL` (default `wan-video/wan-2.5-i2v`; must take `image`, `prompt`, `duration`, `resolution`), `REPLICATE_API_BASE` |
 
-- `MOTION_PROVIDERS`: comma-separated order, e.g. `fal,replicate` to leave NVIDIA out or `replicate,nvidia` to change the priority. Unknown names are ignored.
+- `MOTION_PROVIDERS`: comma-separated order, e.g. `xai,fal` to leave NVIDIA out (it currently answers 404 for some accounts) or `nvidia,xai` to put NVIDIA back first or `replicate,nvidia` to change the priority. Unknown names are ignored.
 - A job moves to the next provider when the current one fails for a provider-side reason: bad or revoked key, no credit, endpoint missing, busy (429), server error, unreadable result, or taking longer than `MOTION_PROVIDER_TIMEOUT_MS` (default 480000, 8 minutes; the last provider gets all the time left of `MOTION_TIMEOUT_MS`). The unfinished remote job is cancelled so it is not billed.
 - **A safety refusal never falls through.** If a provider's screening declines the image or prompt, the job stops there; it is not shopped around to a different provider.
 - A provider that just failed is tried last for `MOTION_PROVIDER_COOLDOWN_MS` (default 120000) so the next videos do not wait on it again. Nothing is ever skipped entirely: if every provider is cooling down they are all still tried.
 - Credits and the daily allowance are charged once per video, whichever provider makes it. They are returned only if every provider fails (safety refusals are not returned).
-- Clip length differs by provider: NVIDIA follows the 2, 4 or 6 second choice; fal.ai's Wan always makes about 5 to 6 seconds (81 to 97 frames at 16 fps); Replicate's Wan 2.5 is requested at 5 seconds. The finished job reports the real length. 4:3 and 3:4 are sent to fal.ai as "auto".
+- Clip length differs by provider: xAI and NVIDIA follow the 2, 4 or 6 second choice (xAI's aspect ratio follows the image); fal.ai's Wan always makes about 5 to 6 seconds (81 to 97 frames at 16 fps); Replicate's Wan 2.5 is requested at 5 seconds. The finished job reports the real length. 4:3 and 3:4 are sent to fal.ai as "auto".
 - `GET /api/motion/status` lists the configured providers (`id`, `name`) and, for administrators only, their `health` (`ready` or `cooling` plus the last error code). Jobs report `provider` and `fallback`.
 
 ### Other settings

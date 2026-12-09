@@ -1,5 +1,5 @@
 /* Viora Motion: image-to-video with automatic fallback between providers, plus Viora Flash prompt help.
-   Providers are tried in order (MOTION_PROVIDERS, default "nvidia,fal,replicate"); only those with a key are used. NVIDIA comes first. If it fails for a
+   Providers are tried in order (MOTION_PROVIDERS, default "xai,nvidia,fal,replicate"); only those with a key are used. xAI Grok Imagine comes first when its key is set. If it fails for a
    provider-side reason (auth, outage, busy, timeout, bad result) the same job moves on to the next one, and credits are only returned if every provider fails.
    A safety refusal never falls through to another provider: shopping a declined image around would defeat the screening.
    Everything that touches a credential runs here, on the server. The website only ever sees job ids, progress and the finished MP4.
@@ -26,14 +26,15 @@ const ASPECTS = ['auto', '16_9', '9_16', '1_1', '4_3', '3_4'];
 const PROMPT_MIN = 3, PROMPT_MAX = 1000;
 const MAX_RESPONSE_BYTES = 80 * 1024 * 1024;
 const MAX_STORED_VIDEO_BYTES = 96 * 1024 * 1024;
-const PROVIDER_IDS = ['nvidia', 'fal', 'replicate'];
-const PROVIDER_NAMES = { nvidia: ['NVIDIA Cosmos3 Nano', 'NVIDIA'], fal: ['fal.ai', 'fal.ai'], replicate: ['Replicate', 'Replicate'] }; // [full name, short name]
+const PROVIDER_IDS = ['xai', 'nvidia', 'fal', 'replicate'];
+const PROVIDER_NAMES = { xai: ['xAI Grok Imagine', 'Grok'], nvidia: ['NVIDIA Cosmos3 Nano', 'NVIDIA'], fal: ['fal.ai', 'fal.ai'], replicate: ['Replicate', 'Replicate'] }; // [full name, short name]
 const SAFE_MODEL_PATH = /^(?!.*(?:^|\/)\.+(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/; // owner/name segments only: never ".." or ".", since the name goes into a URL path
+const XAI_DEFAULT_MODEL = 'grok-imagine-video-1.5';
 const FAL_DEFAULT_MODEL = 'fal-ai/wan-i2v', REPLICATE_DEFAULT_MODEL = 'wan-video/wan-2.5-i2v';
 const FAL_ASPECT = { '16_9': '16:9', '9_16': '9:16', '1_1': '1:1' }; // 4:3 and 3:4 are not offered by fal's Wan: those use "auto"
 const FALLBACK_CODES = new Set(['provider_auth', 'provider_unavailable', 'provider_busy', 'provider_error', 'invalid_request', 'image_too_large', 'timeout']);
 const UNHEALTHY_CODES = new Set(['provider_auth', 'provider_unavailable', 'provider_busy', 'provider_error', 'timeout']);
-const FAL_HOSTS = /(^|\.)(fal\.media|fal\.run|falrun\.com|googleapis\.com)$/i, REPLICATE_HOSTS = /(^|\.)(replicate\.delivery|replicate\.com)$/i, NVIDIA_HOSTS = /(^|\.)(nvidia\.com|nvcf\.nvidia\.com|amazonaws\.com)$/i;
+const XAI_HOSTS = /(^|\.)x\.ai$/i, FAL_HOSTS = /(^|\.)(fal\.media|fal\.run|falrun\.com|googleapis\.com)$/i, REPLICATE_HOSTS = /(^|\.)(replicate\.delivery|replicate\.com)$/i, NVIDIA_HOSTS = /(^|\.)(nvidia\.com|nvcf\.nvidia\.com|amazonaws\.com)$/i;
 const DONE_TTL_MS = 30 * 60e3, FAILED_TTL_MS = 10 * 60e3;
 const SAFETY_WORDS = /safety|guardrail|screen|refus|csam|moderat|policy|harm|unsafe|nsfw|blocked/i;
 
@@ -172,7 +173,9 @@ export function createMotionService({
   const cfg = () => {
     const falModel = String(env.FAL_VIDEO_MODEL || FAL_DEFAULT_MODEL).trim().replace(/^\/+|\/+$/g, '');
     const repModel = String(env.REPLICATE_VIDEO_MODEL || REPLICATE_DEFAULT_MODEL).trim();
+    const xaiModel = String(env.XAI_VIDEO_MODEL || XAI_DEFAULT_MODEL).trim();
     const providers = {
+      xai: { key: env.XAI_VIDEO_KEY || env.XAI_API_KEY || '', base: String(env.XAI_API_BASE || 'https://api.x.ai').replace(/\/+$/, ''), model: xaiModel, modelId: xaiModel, valid: /^[A-Za-z0-9._-]+$/.test(xaiModel) },
       nvidia: { key: env.NVIDIA_VIDEO_KEY || env.NVIDIA_API_KEY || '', url: String(env.NVIDIA_VIDEO_URL || DEFAULT_URL), statusUrl: String(env.NVIDIA_VIDEO_STATUS_URL || DEFAULT_STATUS_URL), modelId: MOTION_MODEL_ID },
       fal: { key: env.FAL_VIDEO_KEY || env.FAL_KEY || '', base: String(env.FAL_VIDEO_BASE || 'https://queue.fal.run').replace(/\/+$/, ''), model: falModel, modelId: falModel, valid: SAFE_MODEL_PATH.test(falModel) },
       replicate: { key: env.REPLICATE_VIDEO_KEY || env.REPLICATE_API_TOKEN || '', base: String(env.REPLICATE_API_BASE || 'https://api.replicate.com').replace(/\/+$/, ''), model: repModel, modelId: repModel, valid: SAFE_MODEL_PATH.test(repModel) && repModel.split('/').length === 2 }
@@ -335,7 +338,38 @@ export function createMotionService({
     if (!video || !looksLikeMp4(video)) { log.error?.('motion: Replicate returned an unreadable result'); throw unreadable('Replicate'); }
     return { video, seconds: 5 };
   }
-  const RUNNERS = { nvidia: runNvidia, fal: runFal, replicate: runReplicate };
+  /* xAI Grok Imagine Video: POST /v1/videos/generations -> { request_id }; poll GET /v1/videos/<id> until status is "done" -> video.url. The image goes in as a data URL. */
+  async function runXai(job, conf, { deadline, signal }) {
+    const c = conf.providers.xai, o = job.options;
+    const auth = { Authorization: `Bearer ${c.key}`, Accept: 'application/json' };
+    const req = { model: c.model, prompt: job.prompt, image: { url: dataUri(job) }, duration: o.seconds, resolution: `${o.quality}p` };
+    if (/1\.5/.test(c.model)) req.generate_audio = false; // 1.5 can add a soundtrack; Motion clips are silent
+    const res = await requestImpl(`${c.base}/v1/videos/generations`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(req), signal: signal(), allowHttp });
+    if (![200, 201, 202].includes(res.status)) throw failWith(res, 'xAI');
+    const id = String(parseJson(res.body)?.request_id || '');
+    if (!/^[A-Za-z0-9-]{8,64}$/.test(id)) throw new MotionError('provider_error', 'The video service did not return a job id, so the result cannot be fetched.', { status: 502 });
+    job.reqId = id;
+    let wait = conf.pollMs, data;
+    for (;;) {
+      await sleepUntil(job, wait, deadline); wait = Math.min(Math.round(wait * 1.4), 15000);
+      const st = await requestImpl(`${c.base}/v1/videos/${id}`, { method: 'GET', headers: auth, signal: signal(), allowHttp });
+      if (st.status >= 400) throw failWith(st, 'xAI');
+      data = parseJson(st.body) || {};
+      if (data.status === 'done') break;
+      if (data.status === 'failed' || data.status === 'expired') {
+        const why = JSON.stringify(data.error ?? data.message ?? '');
+        log.error?.('motion: xAI request', data.status, why.slice(0, 300));
+        if (SAFETY_WORDS.test(why)) throw new MotionError('rejected_by_safety', 'xAI’s safety screening declined this image or prompt. Try a different image or describe the motion another way.', { status: 422, refund: false });
+        throw new MotionError('provider_error', 'The video service had a problem and no video was produced. Try again in a moment.', { status: 502 });
+      }
+    }
+    if (data.video?.respect_moderation === false) throw new MotionError('rejected_by_safety', 'xAI’s safety screening declined this image or prompt. Try a different image or describe the motion another way.', { status: 422, refund: false });
+    job.stage = 'finalizing';
+    const video = await download(data.video?.url, job, XAI_HOSTS);
+    if (!video || !looksLikeMp4(video)) { log.error?.('motion: xAI returned an unreadable result'); throw unreadable('xAI'); }
+    return { video, seconds: o.seconds };
+  }
+  const RUNNERS = { xai: runXai, nvidia: runNvidia, fal: runFal, replicate: runReplicate };
 
   /* Providers hand back a link to the finished file (or, rarely, a data URI). Only that provider's own HTTPS hosts are followed, and no key is sent there. */
   async function download(link, job, hosts) {
