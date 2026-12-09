@@ -517,3 +517,12 @@ test('chat agent: a tool block whose code contains a fence is read whole', () =>
   const block = '```viora-plugin\n' + JSON.stringify({ plugin: 'github', action: 'commit_files', input: { message: 'Use ``` fences' } }) + '\n```';
   assert.equal(parsePluginCall(block).call.input.message, 'Use ``` fences');
 });
+
+test('most active repositories are ranked by the person\'s own recent commits', async t => {
+  const s = await setup(); t.after(s.close);
+  await s.connect('alice');
+  const r = await s.json('alice', 'POST', '/api/plugins/github/actions/most_active_repositories', { input: { days: 365 } });
+  assert.equal(r.body.ok, true, JSON.stringify(r.body));
+  assert.equal(r.body.data.repositories[0].commits, 1);
+  assert.ok(s.gh.state.calls.some(c => c.path.includes('/commits?author=alice')));
+});
