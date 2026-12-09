@@ -227,15 +227,34 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 
 ## Viora Motion (image to video)
 
-`POST /api/motion/generate` starts an image-to-video job on NVIDIA Cosmos3 Nano (`POST https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano`, `model_mode: image2video`). Other routes: `GET /api/motion/status`, `POST /api/motion/prompt` (Viora Flash prompt helper: improve, expand, ideas, tips), `GET /api/motion/jobs/:id`, `GET /api/motion/jobs/:id/video`, `DELETE /api/motion/jobs/:id`. All require a signed-in user. Jobs, videos and usage counters live in memory and reset on restart.
+`POST /api/motion/generate` starts an image-to-video job. Other routes: `GET /api/motion/status`, `POST /api/motion/prompt` (Viora Flash prompt helper: improve, expand, ideas, tips), `GET /api/motion/jobs/:id`, `GET /api/motion/jobs/:id/video`, `DELETE /api/motion/jobs/:id`. All require a signed-in user. Jobs, videos and usage counters live in memory and reset on restart.
 
-- `NVIDIA_VIDEO_KEY`: optional; falls back to `NVIDIA_API_KEY`. Never sent to the browser.
-- `NVIDIA_VIDEO_URL`, `NVIDIA_VIDEO_STATUS_URL`: optional endpoint overrides. The default Cosmos3 Nano hosted route is `https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano`; if it answers 404, check this override and confirm the NVIDIA account has Public API Endpoints access enabled. NVIDIA's model playground can work even when API endpoint access is unavailable.
+### Providers and automatic fallback
+
+Motion tries its providers in order and uses the first that produces a video. Default order: **NVIDIA Cosmos3 Nano → fal.ai (Wan) → Replicate (Wan 2.5)**. A provider is used only if its key is set, so setting just `NVIDIA_API_KEY` behaves exactly as before.
+
+| Provider | Key (never sent to the browser) | Model / endpoint overrides |
+| --- | --- | --- |
+| NVIDIA | `NVIDIA_VIDEO_KEY`, else `NVIDIA_API_KEY` | `NVIDIA_VIDEO_URL`, `NVIDIA_VIDEO_STATUS_URL` (default `https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano`) |
+| fal.ai | `FAL_VIDEO_KEY`, else `FAL_KEY` | `FAL_VIDEO_MODEL` (default `fal-ai/wan-i2v`; must accept the Wan input fields `prompt`, `image_url`, `resolution`, `aspect_ratio`, `num_frames`), `FAL_VIDEO_BASE` |
+| Replicate | `REPLICATE_VIDEO_KEY`, else `REPLICATE_API_TOKEN` | `REPLICATE_VIDEO_MODEL` (default `wan-video/wan-2.5-i2v`; must take `image`, `prompt`, `duration`, `resolution`), `REPLICATE_API_BASE` |
+
+- `MOTION_PROVIDERS`: comma-separated order, e.g. `fal,replicate` to leave NVIDIA out or `replicate,nvidia` to change the priority. Unknown names are ignored.
+- A job moves to the next provider when the current one fails for a provider-side reason: bad or revoked key, no credit, endpoint missing, busy (429), server error, unreadable result, or taking longer than `MOTION_PROVIDER_TIMEOUT_MS` (default 480000, 8 minutes; the last provider gets all the time left of `MOTION_TIMEOUT_MS`). The unfinished remote job is cancelled so it is not billed.
+- **A safety refusal never falls through.** If a provider's screening declines the image or prompt, the job stops there; it is not shopped around to a different provider.
+- A provider that just failed is tried last for `MOTION_PROVIDER_COOLDOWN_MS` (default 120000) so the next videos do not wait on it again. Nothing is ever skipped entirely: if every provider is cooling down they are all still tried.
+- Credits and the daily allowance are charged once per video, whichever provider makes it. They are returned only if every provider fails (safety refusals are not returned).
+- Clip length differs by provider: NVIDIA follows the 2, 4 or 6 second choice; fal.ai's Wan always makes about 5 to 6 seconds (81 to 97 frames at 16 fps); Replicate's Wan 2.5 is requested at 5 seconds. The finished job reports the real length. 4:3 and 3:4 are sent to fal.ai as "auto".
+- `GET /api/motion/status` lists the configured providers (`id`, `name`) and, for administrators only, their `health` (`ready` or `cooling` plus the last error code). Jobs report `provider` and `fallback`.
+
+### Other settings
+
 - Credits: the cost is the "Viora Motion" feature in Admin → Credits (default 5), charged like other features; administrators and premium are exempt, and credits are returned if a video fails.
 - `MOTION_DISABLED`: set to `1` to switch the feature off.
 - `MOTION_DAILY_LIMIT` (6 per user), `MOTION_GLOBAL_DAILY_LIMIT` (200), `MOTION_MAX_CONCURRENT` (2), `MOTION_COOLDOWN_MS` (15000), `MOTION_TIMEOUT_MS` (720000), `MOTION_POLL_MS` (3000), `MOTION_MAX_IMAGE_BYTES` (4 MB), `MOTION_PROMPT_PER_MINUTE` (15).
+- If NVIDIA's Cosmos3 route answers 404, check `NVIDIA_VIDEO_URL` and confirm the NVIDIA account has Public API Endpoints access enabled. NVIDIA's model playground can work even when API endpoint access is unavailable.
 
-The hosted route could not be verified live while building this, so test one generation after setting the key.
+The hosted routes could not be verified live while building this, so test one generation per provider after setting its key (set `MOTION_PROVIDERS` to a single provider to test it alone).
 
 
 ## Viora Linux Engine integration

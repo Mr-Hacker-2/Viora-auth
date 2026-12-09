@@ -7,7 +7,7 @@ const FIXED = { humanizer: 'human', 'pro-search': 'search', code: 'math', math: 
 /* Tools that open their own page instead of a chat assistant. The page cannot be remapped from Labs Management. */
 const FIXED_HREF = { motion: '/labs/motion' };
 const HREF_PATTERN = /^\/labs\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const MOTION_TOOL = { id:'motion',name:'Viora Motion',short:'Bring a still image to life: describe the motion and generate a short AI video.',description:'Viora Motion turns a PNG, JPG or WEBP image into a short video with NVIDIA’s Cosmos3 Nano model. Describe how the scene should move, let Viora Flash sharpen your prompt, then preview and download the result.',category:'Video',icon:'▶',imageId:'',featured:true,active:true,order:5,assistant:'',documentationUrl:'',href:'/labs/motion' };
+const MOTION_TOOL = { id:'motion',name:'Viora Motion',short:'Bring a still image to life: describe the motion and generate a short AI video.',description:'Viora Motion turns a PNG, JPG or WEBP image into a short video with NVIDIA’s Cosmos3 Nano model, falling back to backup providers if it is unavailable. Describe how the scene should move, let Viora Flash sharpen your prompt, then preview and download the result.',category:'Video',icon:'▶',imageId:'',featured:true,active:true,order:5,assistant:'',documentationUrl:'',href:'/labs/motion' };
 const IMAGE_TYPES = {
   'image/png': { ext: 'png', valid: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) },
   'image/jpeg': { ext: 'jpg', valid: b => b.length >= 3 && b[0] === 255 && b[1] === 216 && b[2] === 255 },

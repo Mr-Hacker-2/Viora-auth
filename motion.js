@@ -1,4 +1,7 @@
-/* Viora Motion: image-to-video through NVIDIA's hosted Cosmos3 Nano endpoint, plus Viora Flash prompt help.
+/* Viora Motion: image-to-video with automatic fallback between providers, plus Viora Flash prompt help.
+   Providers are tried in order (MOTION_PROVIDERS, default "nvidia,fal,replicate"); only those with a key are used. NVIDIA comes first. If it fails for a
+   provider-side reason (auth, outage, busy, timeout, bad result) the same job moves on to the next one, and credits are only returned if every provider fails.
+   A safety refusal never falls through to another provider: shopping a declined image around would defeat the screening.
    Everything that touches a credential runs here, on the server. The website only ever sees job ids, progress and the finished MP4.
 
    NVIDIA contract (build.nvidia.com/nvidia/cosmos3-nano, model card "Hosted image-to-video API"):
@@ -23,6 +26,14 @@ const ASPECTS = ['auto', '16_9', '9_16', '1_1', '4_3', '3_4'];
 const PROMPT_MIN = 3, PROMPT_MAX = 1000;
 const MAX_RESPONSE_BYTES = 80 * 1024 * 1024;
 const MAX_STORED_VIDEO_BYTES = 96 * 1024 * 1024;
+const PROVIDER_IDS = ['nvidia', 'fal', 'replicate'];
+const PROVIDER_NAMES = { nvidia: ['NVIDIA Cosmos3 Nano', 'NVIDIA'], fal: ['fal.ai', 'fal.ai'], replicate: ['Replicate', 'Replicate'] }; // [full name, short name]
+const SAFE_MODEL_PATH = /^(?!.*(?:^|\/)\.+(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/; // owner/name segments only: never ".." or ".", since the name goes into a URL path
+const FAL_DEFAULT_MODEL = 'fal-ai/wan-i2v', REPLICATE_DEFAULT_MODEL = 'wan-video/wan-2.5-i2v';
+const FAL_ASPECT = { '16_9': '16:9', '9_16': '9:16', '1_1': '1:1' }; // 4:3 and 3:4 are not offered by fal's Wan: those use "auto"
+const FALLBACK_CODES = new Set(['provider_auth', 'provider_unavailable', 'provider_busy', 'provider_error', 'invalid_request', 'image_too_large', 'timeout']);
+const UNHEALTHY_CODES = new Set(['provider_auth', 'provider_unavailable', 'provider_busy', 'provider_error', 'timeout']);
+const FAL_HOSTS = /(^|\.)(fal\.media|fal\.run|falrun\.com|googleapis\.com)$/i, REPLICATE_HOSTS = /(^|\.)(replicate\.delivery|replicate\.com)$/i, NVIDIA_HOSTS = /(^|\.)(nvidia\.com|nvcf\.nvidia\.com|amazonaws\.com)$/i;
 const DONE_TTL_MS = 30 * 60e3, FAILED_TTL_MS = 10 * 60e3;
 const SAFETY_WORDS = /safety|guardrail|screen|refus|csam|moderat|policy|harm|unsafe|nsfw|blocked/i;
 
@@ -98,16 +109,18 @@ export function parseImage(input, maxBytes) {
   return { bytes, ...type, size };
 }
 
-export function mapProviderStatus(status, text = '') {
+export function mapProviderStatus(status, text = '', name = 'NVIDIA') {
   const snippet = String(text).slice(0, 2000);
-  if (status === 401 || status === 403) return new MotionError('provider_auth', 'Video generation is not available right now. The Viora team has been notified.', { status: 503 });
-  if (status === 404) return new MotionError('provider_unavailable', 'NVIDIA did not find the Cosmos3 Nano endpoint. Check the endpoint URL and confirm your NVIDIA account has Public API Endpoints access enabled.', { status: 503 });
-  if (status === 413) return new MotionError('image_too_large', 'NVIDIA could not accept an image that large. Try a smaller one.', { status: 413 });
+  if (status === 401 || status === 403 || status === 402) return new MotionError('provider_auth', 'Video generation is not available right now. The Viora team has been notified.', { status: 503 });
+  if (status === 404) return new MotionError('provider_unavailable', name === 'NVIDIA'
+    ? 'NVIDIA did not find the Cosmos3 Nano endpoint. Check the endpoint URL and confirm your NVIDIA account has Public API Endpoints access enabled.'
+    : `${name} did not find the video model. Check the model name in the server settings and that the account can use it.`, { status: 503 });
+  if (status === 413) return new MotionError('image_too_large', `${name} could not accept an image that large. Try a smaller one.`, { status: 413 });
   if (status === 422) {
-    if (SAFETY_WORDS.test(snippet)) return new MotionError('rejected_by_safety', 'NVIDIA’s safety screening declined this image or prompt. Try a different image or describe the motion another way.', { status: 422, refund: false });
-    return new MotionError('invalid_request', 'NVIDIA could not use those settings. Try a shorter clip, 480p, or a different image.', { status: 422 });
+    if (SAFETY_WORDS.test(snippet)) return new MotionError('rejected_by_safety', `${name}’s safety screening declined this image or prompt. Try a different image or describe the motion another way.`, { status: 422, refund: false });
+    return new MotionError('invalid_request', `${name} could not use those settings. Try a shorter clip, 480p, or a different image.`, { status: 422 });
   }
-  if (status === 429) return new MotionError('provider_busy', 'NVIDIA’s video service is busy right now. Wait a few minutes and try again.', { status: 503 });
+  if (status === 429) return new MotionError('provider_busy', `${name}’s video service is busy right now. Wait a few minutes and try again.`, { status: 503 });
   return new MotionError('provider_error', 'The video service had a problem and no video was produced. Try again in a moment.', { status: 502 });
 }
 
@@ -156,21 +169,34 @@ export function createMotionService({
   env = process.env, requestImpl = request, allowHttp = false, flash = null, isAdmin = () => false,
   chargeCredits = async () => ({ ok: true, charged: 0 }), refundCredits = async () => {}, creditsEnforced = () => false, creditCostFor = null, log = console
 } = {}) {
-  const cfg = () => ({
-    disabled: /^(1|true|yes|on)$/i.test(String(env.MOTION_DISABLED || '')),
-    key: env.NVIDIA_VIDEO_KEY || env.NVIDIA_API_KEY || '',
-    url: String(env.NVIDIA_VIDEO_URL || DEFAULT_URL),
-    statusUrl: String(env.NVIDIA_VIDEO_STATUS_URL || DEFAULT_STATUS_URL),
-    maxImageBytes: num(env.MOTION_MAX_IMAGE_BYTES, 4 * 1048576, 262144, 8 * 1048576),
-    dailyLimit: num(env.MOTION_DAILY_LIMIT, 6, 1, 1000),
-    globalDailyLimit: num(env.MOTION_GLOBAL_DAILY_LIMIT, 200, 1, 100000),
-    maxConcurrent: num(env.MOTION_MAX_CONCURRENT, 2, 1, 20),
-    cooldownMs: num(env.MOTION_COOLDOWN_MS, 15000, 0, 600000),
-    timeoutMs: num(env.MOTION_TIMEOUT_MS, 12 * 60e3, 1000, 30 * 60e3),
-    pollMs: num(env.MOTION_POLL_MS, 3000, 50, 30000),
-    creditCost: num(env.MOTION_CREDIT_COST, 5, 0, 1000),
-    promptPerMinute: num(env.MOTION_PROMPT_PER_MINUTE, 15, 1, 600)
-  });
+  const cfg = () => {
+    const falModel = String(env.FAL_VIDEO_MODEL || FAL_DEFAULT_MODEL).trim().replace(/^\/+|\/+$/g, '');
+    const repModel = String(env.REPLICATE_VIDEO_MODEL || REPLICATE_DEFAULT_MODEL).trim();
+    const providers = {
+      nvidia: { key: env.NVIDIA_VIDEO_KEY || env.NVIDIA_API_KEY || '', url: String(env.NVIDIA_VIDEO_URL || DEFAULT_URL), statusUrl: String(env.NVIDIA_VIDEO_STATUS_URL || DEFAULT_STATUS_URL), modelId: MOTION_MODEL_ID },
+      fal: { key: env.FAL_VIDEO_KEY || env.FAL_KEY || '', base: String(env.FAL_VIDEO_BASE || 'https://queue.fal.run').replace(/\/+$/, ''), model: falModel, modelId: falModel, valid: SAFE_MODEL_PATH.test(falModel) },
+      replicate: { key: env.REPLICATE_VIDEO_KEY || env.REPLICATE_API_TOKEN || '', base: String(env.REPLICATE_API_BASE || 'https://api.replicate.com').replace(/\/+$/, ''), model: repModel, modelId: repModel, valid: SAFE_MODEL_PATH.test(repModel) && repModel.split('/').length === 2 }
+    };
+    const wanted = String(env.MOTION_PROVIDERS || '').split(',').map(x => x.trim().toLowerCase()).filter((x, i, all) => PROVIDER_IDS.includes(x) && all.indexOf(x) === i);
+    const order = wanted.length ? wanted : PROVIDER_IDS;
+    return {
+      disabled: /^(1|true|yes|on)$/i.test(String(env.MOTION_DISABLED || '')),
+      providers, order, configured: order.filter(id => providers[id].key && providers[id].valid !== false),
+      providerTimeoutMs: num(env.MOTION_PROVIDER_TIMEOUT_MS, 8 * 60e3, 1000, 30 * 60e3),   // how long a provider may take before the next one is tried (the last one gets all the time left)
+      providerCooldownMs: num(env.MOTION_PROVIDER_COOLDOWN_MS, 2 * 60e3, 0, 3600e3),       // a provider that just failed is tried last for this long
+      maxImageBytes: num(env.MOTION_MAX_IMAGE_BYTES, 4 * 1048576, 262144, 8 * 1048576),
+      dailyLimit: num(env.MOTION_DAILY_LIMIT, 6, 1, 1000),
+      globalDailyLimit: num(env.MOTION_GLOBAL_DAILY_LIMIT, 200, 1, 100000),
+      maxConcurrent: num(env.MOTION_MAX_CONCURRENT, 2, 1, 20),
+      cooldownMs: num(env.MOTION_COOLDOWN_MS, 15000, 0, 600000),
+      timeoutMs: num(env.MOTION_TIMEOUT_MS, 12 * 60e3, 1000, 30 * 60e3),
+      pollMs: num(env.MOTION_POLL_MS, 3000, 50, 30000),
+      creditCost: num(env.MOTION_CREDIT_COST, 5, 0, 1000),
+      promptPerMinute: num(env.MOTION_PROMPT_PER_MINUTE, 15, 1, 600)
+    };
+  };
+  const providerInfo = id => ({ id, name: PROVIDER_NAMES[id][0], short: PROVIDER_NAMES[id][1] });
+  const down = new Map();         // provider id -> { until, code }: providers that failed a moment ago
   const jobs = new Map();         // id -> job
   const usage = new Map();        // "<day>|<email>" -> count; "<day>|*" -> count for everyone
   const lastSubmit = new Map();   // email -> time
@@ -200,74 +226,170 @@ export function createMotionService({
   const view = job => ({
     id: job.id, status: job.status, stage: job.stage, elapsedMs: (job.finishedAt || Date.now()) - job.createdAt, timeoutMs: job.timeoutMs,
     polling: !!job.reqId, options: job.options,
+    provider: job.provider ? { id: job.provider.id, name: job.provider.name, short: job.provider.short } : null,
+    fallback: job.attempts.length > 1 || (job.attempts.length === 1 && job.attempts[0].provider !== job.provider?.id),
     ...(job.error ? { error: job.error } : {}),
     ...(job.video ? { video: { bytes: job.video.length, mime: 'video/mp4', url: `/api/motion/jobs/${job.id}/video`, seconds: job.options.seconds, resolution: job.options.resolution } } : {})
   });
 
-  async function runProvider(job, conf) {
-    const deadline = job.startedAt + conf.timeoutMs;
-    const signal = () => AbortSignal.any([job.ctl.signal, AbortSignal.timeout(Math.max(1000, deadline - Date.now()))]);
-    const auth = { Authorization: `Bearer ${conf.key}`, Accept: 'application/json' };
+  const parseJson = body => { try { return JSON.parse(Buffer.from(body).toString('utf8')); } catch { return null; } };
+  const dataUri = job => `data:${job.image.mime};base64,${job.image.bytes.toString('base64')}`;
+  /* Keys are only ever sent to the provider's own address. A status/result link from a response is followed only if it stays under that address. */
+  const under = (link, base) => (typeof link === 'string' && link.startsWith(base + '/')) ? link : '';
+  const failWith = (res, name) => { const text = Buffer.from(res.body).toString('utf8', 0, 2000); log.error?.(`motion: ${name} answered`, res.status, text.slice(0, 300).replace(/\s+/g, ' ')); return mapProviderStatus(res.status, text, name); };
+  const unreadable = name => new MotionError('provider_error', `${name} answered, but the result was not a playable video. Try again.`, { status: 502 });
+  const sleepUntil = async (job, wait, deadline) => { await sleep(Math.min(wait, Math.max(0, deadline - Date.now())), job.ctl.signal); if (Date.now() >= deadline) throw new MotionError('timeout', 'timeout'); };
+
+  /* NVIDIA Cosmos3 Nano. A 200 holds the video; a 202 is polled at the NVCF status URL. */
+  async function runNvidia(job, conf, { deadline, signal }) {
+    const c = conf.providers.nvidia;
+    const auth = { Authorization: `Bearer ${c.key}`, Accept: 'application/json' };
     const payload = JSON.stringify({
-      model_mode: 'image2video', prompt: job.prompt, input_reference: `data:${job.image.mime};base64,${job.image.bytes.toString('base64')}`,
+      model_mode: 'image2video', prompt: job.prompt, input_reference: dataUri(job),
       resolution: job.options.resolution, num_frames: job.options.frames, num_inference_steps: STEPS, fps: FPS
     });
-    job.stage = 'generating';
-    let res = await requestImpl(conf.url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: payload, signal: signal(), allowHttp });
+    let res = await requestImpl(c.url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: payload, signal: signal(), allowHttp });
     let wait = conf.pollMs;
     while (res.status === 202) {
       const reqId = String(res.headers['nvcf-reqid'] || job.reqId || '');
       if (!/^[A-Za-z0-9-]{8,64}$/.test(reqId)) throw new MotionError('provider_error', 'The video service did not return a job id, so the result cannot be fetched.', { status: 502 });
       job.reqId = reqId;
-      await sleep(Math.min(wait, Math.max(0, deadline - Date.now())), job.ctl.signal);
+      await sleepUntil(job, wait, deadline);
       wait = Math.min(Math.round(wait * 1.4), 15000);
-      if (Date.now() >= deadline) throw new MotionError('timeout', 'timeout');
-      res = await requestImpl(conf.statusUrl.replace(/\/?$/, '/') + reqId, { method: 'GET', headers: auth, signal: signal(), allowHttp });
+      res = await requestImpl(c.statusUrl.replace(/\/?$/, '/') + reqId, { method: 'GET', headers: auth, signal: signal(), allowHttp });
     }
-    if (res.status !== 200) {
-      const text = res.body.toString('utf8', 0, 2000);
-      log.error?.('motion: provider answered', res.status, text.slice(0, 300).replace(/\s+/g, ' '));
-      throw mapProviderStatus(res.status, text);
-    }
+    if (res.status !== 200) throw failWith(res, 'NVIDIA');
     job.stage = 'finalizing';
     const type = String(res.headers['content-type'] || '').toLowerCase();
     let video = null;
     if (type.startsWith('video/') || looksLikeMp4(res.body)) video = res.body;
     else {
-      let data = null;
-      try { data = JSON.parse(res.body.toString('utf8')); } catch { /* handled below */ }
+      const data = parseJson(res.body);
       const encoded = data && (data.b64_video ?? data.video ?? data.artifacts?.[0]?.base64);
       if (typeof encoded === 'string' && encoded.length > 100) video = Buffer.from(encoded.replace(/^data:[^,]*,/, ''), 'base64');
-      else if (data && typeof (data.video_url ?? data.url) === 'string') video = await download(String(data.video_url ?? data.url), job, conf);
+      else if (data && typeof (data.video_url ?? data.url) === 'string') video = await download(String(data.video_url ?? data.url), job, NVIDIA_HOSTS);
     }
-    if (!video || !looksLikeMp4(video)) {
-      log.error?.('motion: provider returned an unreadable result', res.status, type);
-      throw new MotionError('provider_error', 'NVIDIA answered, but the result was not a playable video. Try again.', { status: 502 });
-    }
-    return video;
+    if (!video || !looksLikeMp4(video)) { log.error?.('motion: NVIDIA returned an unreadable result', res.status, type); throw unreadable('NVIDIA'); }
+    return { video };
   }
 
-  /* Some NVCF gateways hand back a signed download link instead of inline bytes. Only NVIDIA/AWS hosts over HTTPS; the NVIDIA key is never sent there. */
-  async function download(link, job, conf) {
+  /* fal.ai queue API (Wan image-to-video by default): POST queue.fal.run/<model> -> { request_id, status_url, response_url, cancel_url }; poll status_url until COMPLETED; GET response_url. */
+  async function runFal(job, conf, { deadline, signal }) {
+    const c = conf.providers.fal, o = job.options;
+    const auth = { Authorization: `Key ${c.key}`, Accept: 'application/json' };
+    const frames = Math.max(81, Math.min(100, o.seconds * 16 + 1)); // Wan on fal makes 81-100 frames at 16 fps, so the shortest clip is about 5 seconds
+    const body = JSON.stringify({ prompt: job.prompt, image_url: dataUri(job), resolution: `${o.quality}p`, aspect_ratio: FAL_ASPECT[o.aspect] || 'auto', num_frames: frames, frames_per_second: 16, enable_safety_checker: true });
+    const res = await requestImpl(`${c.base}/${c.model}`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body, signal: signal(), allowHttp });
+    if (![200, 201, 202].includes(res.status)) throw failWith(res, 'fal.ai');
+    const sub = parseJson(res.body) || {};
+    const statusUrl = under(sub.status_url, c.base), responseUrl = under(sub.response_url, c.base), cancelUrl = under(sub.cancel_url, c.base);
+    if (!statusUrl || !responseUrl || !/^[A-Za-z0-9-]{8,64}$/.test(String(sub.request_id || ''))) throw new MotionError('provider_error', 'The video service did not return a job id, so the result cannot be fetched.', { status: 502 });
+    job.reqId = String(sub.request_id);
+    if (cancelUrl) job.cancelRemote = () => requestImpl(cancelUrl, { method: 'PUT', headers: auth, signal: AbortSignal.timeout(10000), allowHttp });
+    let wait = conf.pollMs;
+    for (;;) {
+      await sleepUntil(job, wait, deadline); wait = Math.min(Math.round(wait * 1.4), 15000);
+      const st = await requestImpl(statusUrl, { method: 'GET', headers: auth, signal: signal(), allowHttp });
+      if (st.status >= 400) throw failWith(st, 'fal.ai');
+      const state = String(parseJson(st.body)?.status || '').toUpperCase();
+      if (state === 'COMPLETED') break;
+      if (state && state !== 'IN_QUEUE' && state !== 'IN_PROGRESS') throw new MotionError('provider_error', 'The video service had a problem and no video was produced. Try again in a moment.', { status: 502 });
+    }
+    job.stage = 'finalizing';
+    const out = await requestImpl(responseUrl, { method: 'GET', headers: auth, signal: signal(), allowHttp }); // a failed request answers here with its error status
+    if (out.status !== 200) throw failWith(out, 'fal.ai');
+    const data = parseJson(out.body);
+    const video = await download(data?.video?.url ?? data?.video_url ?? '', job, FAL_HOSTS);
+    if (!video || !looksLikeMp4(video)) { log.error?.('motion: fal.ai returned an unreadable result'); throw unreadable('fal.ai'); }
+    return { video, seconds: Math.round(frames / 16) };
+  }
+
+  /* Replicate: POST /v1/models/<owner>/<name>/predictions -> poll urls.get until succeeded; the output is a file URL. */
+  async function runReplicate(job, conf, { deadline, signal }) {
+    const c = conf.providers.replicate, o = job.options;
+    const auth = { Authorization: `Bearer ${c.key}`, Accept: 'application/json' };
+    const body = JSON.stringify({ input: { image: dataUri(job), prompt: job.prompt, duration: 5, resolution: `${o.quality}p` } }); // Wan 2.5 offers 5 or 10 seconds; 5 keeps the cost down
+    const res = await requestImpl(`${c.base}/v1/models/${c.model}/predictions`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body, signal: signal(), allowHttp });
+    if (![200, 201, 202].includes(res.status)) throw failWith(res, 'Replicate');
+    let pred = parseJson(res.body) || {};
+    const getUrl = under(pred.urls?.get, c.base), cancelUrl = under(pred.urls?.cancel, c.base);
+    if (!getUrl || !/^[A-Za-z0-9]{8,64}$/.test(String(pred.id || ''))) throw new MotionError('provider_error', 'The video service did not return a job id, so the result cannot be fetched.', { status: 502 });
+    job.reqId = String(pred.id);
+    if (cancelUrl) job.cancelRemote = () => requestImpl(cancelUrl, { method: 'POST', headers: auth, signal: AbortSignal.timeout(10000), allowHttp });
+    let wait = conf.pollMs;
+    while (pred.status !== 'succeeded') {
+      if (pred.status === 'failed' || pred.status === 'canceled') {
+        const why = String(pred.error || '');
+        log.error?.('motion: Replicate prediction', pred.status, why.slice(0, 300).replace(/\s+/g, ' '));
+        if (SAFETY_WORDS.test(why)) throw new MotionError('rejected_by_safety', 'Replicate’s safety screening declined this image or prompt. Try a different image or describe the motion another way.', { status: 422, refund: false });
+        throw new MotionError('provider_error', 'The video service had a problem and no video was produced. Try again in a moment.', { status: 502 });
+      }
+      await sleepUntil(job, wait, deadline); wait = Math.min(Math.round(wait * 1.4), 15000);
+      const st = await requestImpl(getUrl, { method: 'GET', headers: auth, signal: signal(), allowHttp });
+      if (st.status >= 400) throw failWith(st, 'Replicate');
+      pred = parseJson(st.body) || {};
+    }
+    job.stage = 'finalizing';
+    const out = pred.output, link = typeof out === 'string' ? out : Array.isArray(out) ? out[0] : out?.url;
+    const video = await download(link, job, REPLICATE_HOSTS);
+    if (!video || !looksLikeMp4(video)) { log.error?.('motion: Replicate returned an unreadable result'); throw unreadable('Replicate'); }
+    return { video, seconds: 5 };
+  }
+  const RUNNERS = { nvidia: runNvidia, fal: runFal, replicate: runReplicate };
+
+  /* Providers hand back a link to the finished file (or, rarely, a data URI). Only that provider's own HTTPS hosts are followed, and no key is sent there. */
+  async function download(link, job, hosts) {
+    if (typeof link !== 'string' || !link) return null;
+    if (link.startsWith('data:')) { const m = /^data:video\/[\w.+-]+;base64,(.*)$/s.exec(link); return m ? Buffer.from(m[1], 'base64') : null; }
     let u; try { u = new URL(link); } catch { return null; }
-    if (!(u.protocol === 'https:' || (allowHttp && u.protocol === 'http:')) || !/(^|\.)(nvidia\.com|nvcf\.nvidia\.com|amazonaws\.com)$/i.test(u.hostname) && !allowHttp) return null;
+    if (!(u.protocol === 'https:' && hosts.test(u.hostname)) && !(allowHttp && u.protocol === 'http:')) return null;
     const res = await requestImpl(u.href, { method: 'GET', headers: { Accept: 'video/mp4,*/*' }, signal: AbortSignal.any([job.ctl.signal, AbortSignal.timeout(120e3)]), allowHttp });
     return res.status === 200 ? res.body : null;
   }
 
+  /* Healthy providers first, in the configured order; ones that failed a moment ago go last rather than being dropped, so a single provider is always tried. */
+  function providerChain(conf) {
+    const now = Date.now(), ready = [], cooling = [];
+    for (const id of conf.configured) (down.get(id)?.until > now ? cooling : ready).push(id);
+    return [...ready, ...cooling];
+  }
+  const stopRemote = job => { const stop = job.cancelRemote; job.cancelRemote = null; if (stop) void Promise.resolve().then(stop).catch(() => {}); };
+
   async function execute(job, conf) {
     job.status = 'running'; job.startedAt = Date.now(); job.updatedAt = job.startedAt;
+    const overall = job.startedAt + conf.timeoutMs;
     try {
-      job.video = await runProvider(job, conf);
-      job.status = 'done'; job.stage = 'done';
+      const chain = providerChain(conf);
+      for (let i = 0; i < chain.length; i++) {
+        const id = chain[i], last = i === chain.length - 1;
+        const deadline = last ? overall : Math.min(overall, Date.now() + conf.providerTimeoutMs);
+        const signal = () => AbortSignal.any([job.ctl.signal, AbortSignal.timeout(Math.max(1000, deadline - Date.now()))]);
+        job.provider = providerInfo(id); job.stage = 'generating'; job.reqId = ''; job.cancelRemote = null; job.updatedAt = Date.now();
+        try {
+          const out = await RUNNERS[id](job, conf, { deadline, signal });
+          job.video = out.video; if (out.seconds) job.options = { ...job.options, seconds: out.seconds };
+          job.attempts.push({ provider: id, ok: true }); down.delete(id);
+          job.status = 'done'; job.stage = 'done';
+          break;
+        } catch (raw) {
+          if (job.cancelled) throw raw;
+          let error = raw;
+          if (!(raw instanceof MotionError)) {
+            const timedOut = Date.now() >= deadline - 1500 || raw?.name === 'TimeoutError' || raw?.cause?.name === 'TimeoutError';
+            error = timedOut ? new MotionError('timeout', 'timeout') : new MotionError('provider_error', 'The video service could not be reached. Try again in a moment.', { status: 502 });
+            if (!timedOut) log.error?.(`motion: request to ${id} failed`, raw?.code || raw?.name || 'error');
+          }
+          stopRemote(job);
+          job.attempts.push({ provider: id, ok: false, code: error.code });
+          if (UNHEALTHY_CODES.has(error.code)) down.set(id, { until: Date.now() + conf.providerCooldownMs, code: error.code });
+          if (last || !FALLBACK_CODES.has(error.code) || Date.now() >= overall - 5000) throw error;
+          log.error?.(`motion: ${id} failed (${error.code}); trying ${chain[i + 1]}`);
+        }
+      }
     } catch (raw) {
       let error = raw;
-      if (job.cancelled) error = new MotionError('cancelled', 'Generation was cancelled.', { status: 499, refund: false });
-      else if (!(raw instanceof MotionError)) {
-        const timedOut = Date.now() >= job.startedAt + conf.timeoutMs - 1500 || raw?.name === 'TimeoutError' || raw?.cause?.name === 'TimeoutError';
-        error = timedOut ? new MotionError('timeout', 'timeout') : new MotionError('provider_error', 'The video service could not be reached. Try again in a moment.', { status: 502 });
-        if (!timedOut) log.error?.('motion: request to provider failed', raw?.code || raw?.name || 'error');
-      }
+      if (job.cancelled) { stopRemote(job); error = new MotionError('cancelled', 'Generation was cancelled.', { status: 499, refund: false }); }
+      else if (!(raw instanceof MotionError)) error = new MotionError('provider_error', 'The video service could not be reached. Try again in a moment.', { status: 502 });
       if (error.code === 'timeout') error = new MotionError('timeout', `Generation took longer than ${Math.round(conf.timeoutMs / 60e3)} minutes and was stopped. Try a shorter clip at 480p.`, { status: 504 });
       job.status = job.cancelled ? 'cancelled' : 'failed'; job.stage = job.status; job.error = { code: error.code, message: error.message };
       if (error.refund) { bump(job.owner, -1); void Promise.resolve(refundCredits(job.user, job.charge)).catch(() => {}); }
@@ -289,7 +411,7 @@ export function createMotionService({
   async function submit(user, body) {
     const conf = cfg();
     if (conf.disabled) throw new MotionError('disabled', 'Viora Motion is switched off right now.', { status: 503, refund: false });
-    if (!conf.key) throw new MotionError('not_configured', 'Viora Motion is not set up on the server yet.', { status: 503, refund: false });
+    if (!conf.configured.length) throw new MotionError('not_configured', 'Viora Motion is not set up on the server yet.', { status: 503, refund: false });
     const prompt = cleanText(body?.prompt, PROMPT_MAX);
     if (prompt.length < PROMPT_MIN) throw new MotionError('prompt_required', 'Describe how the image should move (at least a few words).', { status: 400, refund: false });
     const image = parseImage(body?.image, conf.maxImageBytes);
@@ -307,7 +429,7 @@ export function createMotionService({
     lastSubmit.set(user.email, Date.now()); bump(user.email, 1);
     const now = Date.now();
     const job = { id: crypto.randomBytes(12).toString('hex'), owner: user.email, user, status: 'queued', stage: 'queued', createdAt: now, startedAt: now, updatedAt: now, finishedAt: 0,
-      timeoutMs: conf.timeoutMs, prompt, image, options, charged: charge.charged || 0, charge, ctl: new AbortController(), cancelled: false, reqId: '', video: null, error: null };
+      timeoutMs: conf.timeoutMs, prompt, image, options, charged: charge.charged || 0, charge, ctl: new AbortController(), cancelled: false, reqId: '', video: null, error: null, provider: null, attempts: [], cancelRemote: null };
     jobs.set(job.id, job);
     void execute(job, conf);
     return job;
@@ -364,8 +486,10 @@ export function createMotionService({
     try {
       if (req.method === 'GET' && path === '/api/motion/status') {
         const conf = cfg(), mine = running().find(j => j.owner === user.email);
-        const available = !conf.disabled && !!conf.key;
-        return send(200, { available, reason: conf.disabled ? 'disabled' : !conf.key ? 'not_configured' : '', model: MOTION_MODEL_NAME, modelId: MOTION_MODEL_ID, flash: !!flash,
+        const available = !conf.disabled && conf.configured.length > 0, primary = conf.configured[0] || 'nvidia';
+        return send(200, { available, reason: conf.disabled ? 'disabled' : !conf.configured.length ? 'not_configured' : '', model: PROVIDER_NAMES[primary][0], modelId: conf.providers[primary].modelId, flash: !!flash,
+          providers: conf.configured.map(providerInfo),
+          ...(isAdmin(user) ? { health: conf.configured.map(id => ({ ...providerInfo(id), model: conf.providers[id].modelId, state: down.get(id)?.until > Date.now() ? 'cooling' : 'ready', lastError: down.get(id)?.until > Date.now() ? down.get(id).code : '' })) } : {}),
           limits: { maxImageBytes: conf.maxImageBytes, promptMin: PROMPT_MIN, promptMax: PROMPT_MAX, seconds: DURATIONS, qualities: QUALITIES, aspects: ASPECTS, dailyLimit: isAdmin(user) ? null : conf.dailyLimit, usedToday: used(user.email),
             remainingToday: isAdmin(user) ? null : Math.max(0, conf.dailyLimit - used(user.email)), creditCost: creditCostFor ? await creditCostFor(user) : creditsEnforced() ? conf.creditCost : 0, timeoutMs: conf.timeoutMs },
           activeJob: mine ? mine.id : null });
