@@ -268,7 +268,7 @@ Per-user connected apps that Viora can use from chat. GitHub is the first fully 
 ### GitHub App setup (github.com → Settings → Developer settings → GitHub Apps → New)
 
 - **Callback URL:** `<BASE_URL>/api/plugins/github/callback`. Tick **Request user authorization (OAuth) during installation**. Leave **Expire user authorization tokens** on (default). Webhooks: off. Setup URL: none.
-- **Repository permissions (only these):** Metadata: read, Contents: read, Issues: read and write, Pull requests: read and write. No account or organization permissions.
+- **Repository permissions (only these):** Metadata: read, Contents: read and write, Repository creation: read and write, Issues: read and write, Pull requests: read and write. No account or organization permissions.
 - **Where can this app be installed:** Any account.
 - Copy the Client ID, generate a client secret, and note the slug. People pick the repositories to share when they install the app ("Only select repositories") and can change that in GitHub at any time.
 

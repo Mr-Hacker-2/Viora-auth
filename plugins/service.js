@@ -202,9 +202,10 @@ export function createPluginService({
       if (!rec) return { ok: false, notConnected: { pluginId: mod.id, name: mod.name }, error: { code: 'not_connected', message: `${mod.name} is not connected. Connect it first.` }, status: 409 };
       if (rec.status === 'needs_reconnect') return { ok: false, notConnected: { pluginId: mod.id, name: mod.name, reconnect: true }, error: { code: 'reauthorization_required', message: `${mod.name} needs to be reconnected.` }, status: 401 };
       if (action.risk === 'write' && !confirmed) {
+        action.check?.(clean);
         const summary = action.summarize ? action.summarize(clean) : `${action.title}`;
         const token = sign({ t: 'pconf', u: uid, p: mod.id, a: action.id, i: clean, n: crypto.randomUUID(), exp: now() + 10 * MINUTE });
-        return { ok: false, needsConfirmation: { token, plugin: mod.id, action: action.id, title: action.title, summary: cleanText(summary, 400), expiresInSeconds: 600 }, status: 202 };
+        return { ok: false, needsConfirmation: { token, plugin: mod.id, action: action.id, title: action.title, summary: cleanText(summary, 400), ...(action.preview ? { preview: action.preview(clean) } : {}), expiresInSeconds: 600 }, status: 202 };
       }
       const ctx = contextFor(uid, mod);
       const result = await action.execute(ctx, clean);
@@ -334,7 +335,7 @@ export function createPluginService({
       if (req.method === 'GET' && !a) return reply(res, 200, await catalogFor(user), cors);
       if (req.method === 'GET' && a === 'history') return reply(res, 200, { history: await journalRead(`plugins/history/${uidOf(user.email)}.json`, 100) }, cors);
       if (req.method === 'POST' && a === 'confirm') {
-        const body = await readBody(req, 40000);
+        const body = await readBody(req, 300000); // the signed token carries the code being confirmed
         const out = await confirm({ user, token: String(body.token || '') });
         return reply(res, out.status || 200, out, cors);
       }
