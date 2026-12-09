@@ -1,7 +1,7 @@
 /* GitHub, as a GitHub App (user-to-server tokens).
    Why a GitHub App: its permissions are fixed on the app, the person picks which repositories to install it on ("Only select repositories"),
    user tokens expire after 8 hours and are renewed with a refresh token, and a token can never reach a repository the app is not installed on.
-   Permissions to give the app (nothing else): Metadata: read, Contents: read & write, Repository creation: read & write, Issues: read & write, Pull requests: read & write.
+   Permissions to give the app (nothing else): Metadata: read, Contents: read & write, Repository creation: read & write, Administration: read & write (deleting), Issues: read & write, Pull requests: read & write.
    Do NOT enable "Expire user authorization tokens" off, and enable "Request user authorization (OAuth) during installation". */
 import { PluginError } from '../errors.js';
 
@@ -88,13 +88,13 @@ function checkFiles(files) {
     if (/^\.github\/workflows\//i.test(f.path)) throw bad('Viora cannot change GitHub Actions workflow files.');
     if (seen.has(f.path)) throw bad(`${f.path} is listed twice. Put all its edits in one entry.`);
     seen.add(f.path);
-    if ((f.content === undefined) === !f.edits?.length) throw bad(`Give either "content" or "edits" for ${f.path}.`);
+    if ([f.content !== undefined, !!f.edits?.length, f.delete === true].filter(Boolean).length !== 1) throw bad(`Give exactly one of "content", "edits" or "delete" for ${f.path}.`);
     size += (f.content || '').length + (f.edits || []).reduce((n, e) => n + e.find.length + e.replace.length, 0);
   }
   if (size > MAX_CHANGE_CHARS) throw bad('That change is too large for one commit. Split it into smaller commits.');
 }
 const prefixed = (mark, value) => value.split('\n').map(line => mark + line).join('\n');
-const previewFiles = files => files.map(f => f.content !== undefined
+const previewFiles = files => files.map(f => f.delete ? `=== ${f.path} (DELETE this file) ===` : f.content !== undefined
   ? `=== ${f.path} (whole file) ===\n${f.content}`
   : `=== ${f.path} ===\n` + f.edits.map(e => `${prefixed('- ', e.find)}\n${prefixed('+ ', e.replace)}`).join('\n\n')).join('\n\n');
 
@@ -125,6 +125,7 @@ export const permissions = [
   { id: 'contents', label: 'Code (read and write)', description: 'Browse and read files and commits, and commit to a separate branch when you confirm. Viora never commits straight to your default branch.', access: 'write' },
   { id: 'issues', label: 'Issues (read and write)', description: 'List issues, create issues and add comments. Writes always ask you first.', access: 'write' },
   { id: 'repository_creation', label: 'Create repositories', description: 'Create a new repository when you confirm.', access: 'write' },
+  { id: 'administration', label: 'Delete repositories', description: 'Delete a repository only after you type its name to approve.', access: 'write' },
   { id: 'pull_requests', label: 'Pull requests (read and write)', description: 'Read and summarize pull requests, and open one when you confirm.', access: 'write' }
 ];
 
@@ -278,14 +279,14 @@ export const actions = [
   },
   {
     id: 'commit_files', title: 'Commit code', risk: 'write',
-    description: 'Write code: commit changes to a new or existing branch that is NOT the default branch, and open a pull request when "pr_title" is given. "files" is a list of {"path", "content"} for new or small files, or {"path", "edits":[{"find","replace"}]} to change part of an existing file (each "find" must be exact text that occurs once).',
+    description: 'Write code: commit changes to a new or existing branch that is NOT the default branch, and open a pull request when "pr_title" is given. "files" is a list of {"path", "content"} for new or small files, or {"path", "edits":[{"find","replace"}]} to change part of an existing file (each "find" must be exact text that occurs once), or {"path", "delete":true} to remove a file.',
     input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'branch', 'message', 'files'], properties: { ...repoProps, branch: { type: 'string', pattern: BRANCH }, message: { type: 'string', minLength: 3, maxLength: 500 },
-      files: { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, required: ['path'], properties: { path: { type: 'string', minLength: 1, maxLength: 300 }, content: { type: 'string', maxLength: MAX_CHANGE_CHARS },
+      files: { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, required: ['path'], properties: { path: { type: 'string', minLength: 1, maxLength: 300 }, content: { type: 'string', maxLength: MAX_CHANGE_CHARS }, delete: { type: 'boolean' },
         edits: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, required: ['find', 'replace'], properties: { find: { type: 'string', minLength: 1, maxLength: 20000 }, replace: { type: 'string', maxLength: 20000 } } } } } } },
       pr_title: { type: 'string', minLength: 3, maxLength: 200 }, pr_body: text(8000) } },
     output: { type: 'object', properties: { branch: { type: 'string' }, commit: { type: 'string' }, files_changed: { type: 'integer' }, url: { type: 'string' }, pull_request_url: { type: 'string' }, pull_request_error: { type: 'string' } } },
     check: i => checkFiles(i.files),
-    summarize: i => `Commit to ${i.owner}/${i.repo} on branch ${i.branch}${i.pr_title ? ' and open a pull request' : ''}: ${i.files.map(f => f.path).join(', ')}`,
+    summarize: i => `Commit to ${i.owner}/${i.repo} on branch ${i.branch}${i.pr_title ? ' and open a pull request' : ''}: ${i.files.map(f => f.delete ? `DELETE ${f.path}` : f.path).join(', ')}`,
     preview: i => `${i.message}\n${i.pr_title ? `\nPull request: ${i.pr_title}\n${i.pr_body || ''}\n` : ''}\n${previewFiles(i.files)}`,
     async execute(ctx, input) {
       checkFiles(input.files);
@@ -299,7 +300,7 @@ export const actions = [
       const parent = from.object.sha;
       const parentCommit = await gh(ctx, `${base}/git/commits/${parent}`, { what });
       const tree = [];
-      for (const file of input.files) tree.push({ path: file.path, mode: '100644', type: 'blob', content: await nextContent(ctx, input, file, parent) });
+      for (const file of input.files) tree.push({ path: file.path, mode: '100644', type: 'blob', ...(file.delete ? { sha: null } : { content: await nextContent(ctx, input, file, parent) }) });
       const newTree = await gh(ctx, `${base}/git/trees`, { method: 'POST', body: { base_tree: parentCommit.tree.sha, tree }, what });
       const commit = await gh(ctx, `${base}/git/commits`, { method: 'POST', body: { message: input.message, tree: newTree.sha, parents: [parent] }, what });
       if (head) await gh(ctx, `${base}/git/refs/heads/${ref}`, { method: 'PATCH', body: { sha: commit.sha, force: false }, what });
@@ -311,6 +312,40 @@ export const actions = [
         catch (error) { out.pull_request_error = error.message; }
       }
       return out;
+    }
+  },
+  {
+    id: 'delete_branch', title: 'Delete a branch', risk: 'write', description: 'Delete a branch that is not the default branch.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'branch'], properties: { ...repoProps, branch: { type: 'string', pattern: BRANCH } } },
+    output: { type: 'object', properties: { deleted: { type: 'string' } } },
+    summarize: i => `Delete branch ${i.branch} in ${i.owner}/${i.repo}. Commits that are only on this branch will be lost.`,
+    async execute(ctx, input) {
+      const what = 'delete this branch';
+      const { default_branch: main } = await gh(ctx, repoPath(input), { what });
+      if (input.branch === main) throw bad(`${main} is the default branch, so Viora will not delete it.`);
+      await gh(ctx, `${repoPath(input)}/git/refs/heads/${input.branch.split('/').map(encodeURIComponent).join('/')}`, { method: 'DELETE', what });
+      return { deleted: input.branch };
+    }
+  },
+  {
+    id: 'close_issue', title: 'Close an issue or pull request', risk: 'write', description: 'Close an issue or pull request. It can be reopened later.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'number'], properties: { ...repoProps, number: { type: 'integer', minimum: 1 } } },
+    output: { type: 'object', properties: { number: { type: 'integer' }, state: { type: 'string' }, url: { type: 'string' } } },
+    summarize: i => `Close #${i.number} in ${i.owner}/${i.repo}`,
+    async execute(ctx, input) {
+      const r = await gh(ctx, `${repoPath(input)}/issues/${input.number}`, { method: 'PATCH', body: { state: 'closed' }, what: 'close this' });
+      return { number: r.number, state: r.state, url: r.html_url };
+    }
+  },
+  {
+    id: 'delete_repository', title: 'Delete a repository', risk: 'write', description: 'Permanently delete a whole repository. The person must type its full name to approve.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: repoProps },
+    output: { type: 'object', properties: { deleted: { type: 'string' } } },
+    summarize: i => `PERMANENTLY DELETE the repository ${i.owner}/${i.repo}, including its code, issues and pull requests`,
+    requireText: i => `${i.owner}/${i.repo}`,
+    async execute(ctx, input) {
+      await gh(ctx, repoPath(input), { method: 'DELETE', what: 'delete this repository' });
+      return { deleted: `${input.owner}/${input.repo}` };
     }
   },
   {
@@ -373,7 +408,7 @@ async function tokenRequest(env, fetchImpl, params, now = Date.now) {
 export default {
   id: 'github', name: 'GitHub', version: '1.0.0', icon: 'github', category: 'developer', availability: 'available', homepage: 'https://github.com',
   description: 'Browse repositories, read code and pull requests, commit code to branches, and create issues and pull requests, only in the repositories you choose.',
-  longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, asks for your confirmation before anything is created, committed or commented.',
+  longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, asks for your confirmation before anything is created, committed, commented, closed or deleted.',
   auth: { type: 'oauth2', provider: 'github-app' },
   keywords: /\b(?:github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?|(?:open|closed|my|list|new|create(?: an?)?|file an?) issues?|issue #?\d+)\b|\breadme\b.*\b[\w-]+\/[\w.-]+/i,
   permissions, actions, prepareInput,

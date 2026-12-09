@@ -205,7 +205,7 @@ export function createPluginService({
         action.check?.(clean);
         const summary = action.summarize ? action.summarize(clean) : `${action.title}`;
         const token = sign({ t: 'pconf', u: uid, p: mod.id, a: action.id, i: clean, n: crypto.randomUUID(), exp: now() + 10 * MINUTE });
-        return { ok: false, needsConfirmation: { token, plugin: mod.id, action: action.id, title: action.title, summary: cleanText(summary, 400), ...(action.preview ? { preview: action.preview(clean) } : {}), expiresInSeconds: 600 }, status: 202 };
+        return { ok: false, needsConfirmation: { token, plugin: mod.id, action: action.id, title: action.title, summary: cleanText(summary, 400), ...(action.preview ? { preview: action.preview(clean) } : {}), ...(action.requireText ? { requireText: action.requireText(clean) } : {}), expiresInSeconds: 600 }, status: 202 };
       }
       const ctx = contextFor(uid, mod);
       const result = await action.execute(ctx, clean);
@@ -220,11 +220,13 @@ export function createPluginService({
     }
   }
 
-  async function confirm({ user, token }) {
+  async function confirm({ user, token, typed }) {
     const p = unsign(token);
     const uid = uidOf(user.email);
     if (!p || p.t !== 'pconf' || p.exp < now()) return { ok: false, error: { code: 'confirmation_expired', message: 'This confirmation expired. Ask again to get a new one.' }, status: 410 };
     if (p.u !== uid) return { ok: false, error: { code: 'forbidden', message: 'This confirmation belongs to a different account.' }, status: 403 };
+    const required = modules.get(p.p)?.actions.find(a => a.id === p.a)?.requireText?.(p.i);
+    if (required && String(typed || '').trim() !== required) return { ok: false, error: { code: 'confirmation_mismatch', message: `Type ${required} exactly to approve this. Nothing was changed.` }, status: 400 };
     if (usedConfirmations.has(p.n)) return { ok: false, error: { code: 'already_confirmed', message: 'This action was already confirmed.' }, status: 409 };
     usedConfirmations.set(p.n, p.exp);
     for (const [n, exp] of usedConfirmations) if (exp < now()) usedConfirmations.delete(n);
@@ -336,7 +338,7 @@ export function createPluginService({
       if (req.method === 'GET' && a === 'history') return reply(res, 200, { history: await journalRead(`plugins/history/${uidOf(user.email)}.json`, 100) }, cors);
       if (req.method === 'POST' && a === 'confirm') {
         const body = await readBody(req, 300000); // the signed token carries the code being confirmed
-        const out = await confirm({ user, token: String(body.token || '') });
+        const out = await confirm({ user, token: String(body.token || ''), typed: body.typed });
         return reply(res, out.status || 200, out, cors);
       }
       if (!a) return reply(res, 404, { error: 'Not found.' }, cors);
