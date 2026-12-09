@@ -13,6 +13,7 @@ import { createSpeechService, SpeechError } from './speech.js';
 import { systemFor, heuristicIntent, modelIntent, modelResearchDecision, taskGuide, qualityNotes, EDIT_TASKS } from './intelligence.js';
 import { planThink, THINK_GUIDE, THINK_LIMITS, thinkTemperature, thinkReport, createReasoningStripper, stripReasoningFromEvent } from './think.js';
 import { accountFlowDecision } from './auth-flow.js';
+import { createAdminAccess } from './admin-access.js';
 import { clientIp, seenUpdate, cleanLocation, locationPrompt, adminLocation, NO_LOCATION_PROMPT } from './visitor.js';
 import { PASSWORD_MAX, checkPassword, hashPassword, verifyPassword, DUMMY_HASH } from './password.js';
 import { generateRecoveryCodes, consumeRecoveryCode, withAccountLock } from './recovery.js';
@@ -181,6 +182,7 @@ async function writeAdminAudit(actor, action, target, outcome, details = {}, tag
   try { await putJson(key, event); return true; }
   catch (error) { console.error('admin audit write failed:', error?.message || error); return false; }
 }
+const adminAccess = createAdminAccess({ b2Ready: () => b2Ready(), getJson: key => getJson(key), putJson: (key, value) => putJson(key, value), audit: writeAdminAudit });
 const storageAdmin = createStorageAdmin({
   b2Ready, getBucketInfo, listObjects, listObjectVersions, deleteObjectVersion,
   audit: writeAdminAudit
@@ -765,12 +767,17 @@ async function handleAdminPasswordLogin(req, res) {
   if (!SITE) return json(res, 503, { error: 'Admin password sign-in requires SITE_URL to be configured.' });
   const origin = req.headers.origin;
   if (origin && origin !== SITE) return json(res, 403, { error: 'Sign in from the Viora website.' });
-  const ip = req.socket?.remoteAddress || 'unknown';
+  // The socket address is Render's proxy, shared by everyone, so the limit is per visitor address. The overall limit still
+  // bounds password guessing by someone who changes or fakes addresses.
+  const ip = clientIp(req) || 'unknown';
   const now = Date.now();
-  const attempts = (adminLoginAttempts.get(ip) || []).filter(at => now - at < 15 * 60e3);
-  if (attempts.length >= 5) return json(res, 429, { error: 'Too many sign-in attempts. Try again in 15 minutes.' });
+  const recentTries = key => (adminLoginAttempts.get(key) || []).filter(at => now - at < 15 * 60e3);
+  const attempts = recentTries(ip), overall = recentTries('*');
+  if (attempts.length >= 5 || overall.length >= 50) return json(res, 429, { error: 'Too many sign-in attempts. Try again in 15 minutes.' });
   attempts.push(now);
+  overall.push(now);
   adminLoginAttempts.set(ip, attempts);
+  adminLoginAttempts.set('*', overall);
   for (const [key, values] of adminLoginAttempts) {
     const recent = values.filter(at => now - at < 15 * 60e3);
     if (recent.length) adminLoginAttempts.set(key, recent); else adminLoginAttempts.delete(key);
@@ -786,7 +793,7 @@ async function handleAdminPasswordLogin(req, res) {
   const supplied = Buffer.from(String(body.password || ''), 'utf8');
   const expected = Buffer.from(ADMIN_ACCESS_PASSWORD, 'utf8');
   const valid = supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
-  if (!valid) { await writeAdminAudit('unknown', 'admin_password_login', 'admin', 'denied'); return json(res, 401, { error: 'Incorrect administrator password.' }); }
+  if (!valid) { await writeAdminAudit('unknown', 'admin_password_login', 'admin', 'denied', { ip }); return json(res, 401, { error: 'Incorrect administrator password.' }); }
   const email = [...ADMIN_EMAILS][0] || PASSWORD_ADMIN_EMAIL;
   const expiresAt = Date.now() + 12 * 60 * 60e3;
   // If this email also has a normal Viora account, the session must carry that account's id. Every admin request checks it
@@ -795,7 +802,8 @@ async function handleAdminPasswordLogin(req, res) {
   let sv = 0;
   try { const rec = await getJson(userKey(email)); accountId = rec?.accountId || null; sv = rec?.sessionVersion || 0; } catch { /* storage hiccup: fall back to an id-less token */ }
   const token = sign({ email, name: 'Viora Administrator', pwAdmin: true, sv, ...(accountId ? { accountId } : {}), exp: expiresAt });
-  await writeAdminAudit(email, 'admin_password_login', email, 'success');
+  await writeAdminAudit(email, 'admin_password_login', email, 'success', { ip });
+  await adminAccess.seen(email, clientIp(req), req.headers['user-agent']).catch(e => console.error('admin address check failed:', e?.message || e));
   return json(res, 200, { ok: true, token, email, expiresAt });
 }
 
@@ -1109,6 +1117,13 @@ async function handleAdmin(req, res, u) {
   const actor = auth.user.email;
   if (limited('admin:' + actor, 120)) return /* one admin view makes several requests */ json(res, 429, { error: 'Slow down a little, then try again.' });
   const path = u.pathname;
+  // Also covers admins who arrive with an existing Google or password session, without using the password form.
+  const visit = await adminAccess.seen(actor, clientIp(req), req.headers['user-agent']).catch(e => { console.error('admin address check failed:', e?.message || e); return { newIp: false, askLocation: false }; });
+  if (req.method === 'POST' && path === '/api/admin/checkin') {
+    let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid check-in.' }); }
+    try { return json(res, 200, await adminAccess.checkin(actor, clientIp(req), body)); }
+    catch { return json(res, 503, { error: 'The check-in could not be saved.' }); }
+  }
   const labsHandled = await handleLabsAdmin(req, res, u, actor, { b2Ready, getJson, putJson, getObject, putObject, readBody, audit: writeAdminAudit, cors, json: (response, code, data) => { json(response, code, data); return true; } });
   if (labsHandled) return;
   if (await siteControl.handleAdmin(req, res, u, actor)) return;
@@ -1199,7 +1214,7 @@ async function handleAdmin(req, res, u) {
     } catch (error) { return json(res, 400, { error: error.message || 'Storage deletion could not be completed.' }); }
   }
   if (req.method === 'GET' && path === '/api/admin/session') {
-    return json(res, 200, { ok: true, role: 'admin', email: actor });
+    return json(res, 200, { ok: true, role: 'admin', email: actor, askLocation: visit.askLocation });
   }
   if (req.method === 'GET' && path === '/api/admin/models') {
     const models = Object.entries(ASSIST).map(([id, config]) => ({
