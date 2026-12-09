@@ -1,6 +1,7 @@
 /* Viora Motion: image-to-video with automatic fallback between providers, plus Viora Flash prompt help.
-   Providers are tried in order (MOTION_PROVIDERS, default "nvidia,fal,replicate"); only those with a key are used. NVIDIA comes first. If it fails for a
-   provider-side reason (auth, outage, busy, timeout, bad result) the same job moves on to the next one, and credits are only returned if every provider fails.
+   NVIDIA Cosmos3 Nano is the default and only provider (key: NVIDIA_VIDEO_KEY, else NVIDIA_API_KEY). Backups are opt-in: list them in MOTION_PROVIDERS
+   (for example "nvidia,fal,replicate"). When several are listed they are tried in order, only those with a key are used, and if one fails for a provider-side
+   reason (auth, outage, busy, timeout, bad result) the same job moves on to the next one; credits are only returned if every provider fails.
    A safety refusal never falls through to another provider: shopping a declined image around would defeat the screening.
    Everything that touches a credential runs here, on the server. The website only ever sees job ids, progress and the finished MP4.
 
@@ -27,6 +28,7 @@ const PROMPT_MIN = 3, PROMPT_MAX = 1000;
 const MAX_RESPONSE_BYTES = 80 * 1024 * 1024;
 const MAX_STORED_VIDEO_BYTES = 96 * 1024 * 1024;
 const PROVIDER_IDS = ['nvidia', 'fal', 'replicate'];
+const DEFAULT_PROVIDERS = ['nvidia']; // fal.ai and Replicate only run when MOTION_PROVIDERS names them
 const PROVIDER_NAMES = { nvidia: ['NVIDIA Cosmos3 Nano', 'NVIDIA'], fal: ['fal.ai', 'fal.ai'], replicate: ['Replicate', 'Replicate'] }; // [full name, short name]
 const SAFE_MODEL_PATH = /^(?!.*(?:^|\/)\.+(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/; // owner/name segments only: never ".." or ".", since the name goes into a URL path
 const FAL_DEFAULT_MODEL = 'fal-ai/wan-i2v', REPLICATE_DEFAULT_MODEL = 'wan-video/wan-2.5-i2v';
@@ -178,7 +180,7 @@ export function createMotionService({
       replicate: { key: env.REPLICATE_VIDEO_KEY || env.REPLICATE_API_TOKEN || '', base: String(env.REPLICATE_API_BASE || 'https://api.replicate.com').replace(/\/+$/, ''), model: repModel, modelId: repModel, valid: SAFE_MODEL_PATH.test(repModel) && repModel.split('/').length === 2 }
     };
     const wanted = String(env.MOTION_PROVIDERS || '').split(',').map(x => x.trim().toLowerCase()).filter((x, i, all) => PROVIDER_IDS.includes(x) && all.indexOf(x) === i);
-    const order = wanted.length ? wanted : PROVIDER_IDS;
+    const order = wanted.length ? wanted : DEFAULT_PROVIDERS;
     return {
       disabled: /^(1|true|yes|on)$/i.test(String(env.MOTION_DISABLED || '')),
       providers, order, configured: order.filter(id => providers[id].key && providers[id].valid !== false),

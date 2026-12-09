@@ -229,9 +229,11 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 
 `POST /api/motion/generate` starts an image-to-video job. Other routes: `GET /api/motion/status`, `POST /api/motion/prompt` (Viora Flash prompt helper: improve, expand, ideas, tips), `GET /api/motion/jobs/:id`, `GET /api/motion/jobs/:id/video`, `DELETE /api/motion/jobs/:id`. All require a signed-in user. Jobs, videos and usage counters live in memory and reset on restart.
 
-### Providers and automatic fallback
+### Providers and optional fallback
 
-Motion tries its providers in order and uses the first that produces a video. Default order: **NVIDIA Cosmos3 Nano → fal.ai (Wan) → Replicate (Wan 2.5)**. A provider is used only if its key is set, so setting just `NVIDIA_API_KEY` behaves exactly as before.
+By default Motion uses **NVIDIA Cosmos3 Nano only**, with `NVIDIA_VIDEO_KEY` or else the `NVIDIA_API_KEY` already set on the server. fal.ai (Wan) and Replicate (Wan 2.5) are backups that stay off unless you list them in `MOTION_PROVIDERS` (for example `nvidia,fal,replicate`). Listed providers are tried in order and a provider is used only if its key is set.
+
+If `MOTION_PROVIDERS` is set on Render to anything else, clear it or set it to `nvidia`.
 
 | Provider | Key (never sent to the browser) | Model / endpoint overrides |
 | --- | --- | --- |
@@ -239,7 +241,7 @@ Motion tries its providers in order and uses the first that produces a video. De
 | fal.ai | `FAL_VIDEO_KEY`, else `FAL_KEY` | `FAL_VIDEO_MODEL` (default `fal-ai/wan-i2v`; must accept the Wan input fields `prompt`, `image_url`, `resolution`, `aspect_ratio`, `num_frames`), `FAL_VIDEO_BASE` |
 | Replicate | `REPLICATE_VIDEO_KEY`, else `REPLICATE_API_TOKEN` | `REPLICATE_VIDEO_MODEL` (default `wan-video/wan-2.5-i2v`; must take `image`, `prompt`, `duration`, `resolution`), `REPLICATE_API_BASE` |
 
-- `MOTION_PROVIDERS`: comma-separated order, e.g. `fal,replicate` to leave NVIDIA out or `replicate,nvidia` to change the priority. Unknown names are ignored.
+- `MOTION_PROVIDERS`: comma-separated order. Unset means `nvidia` only. For example `nvidia,fal,replicate` adds backups, or `fal,replicate` leaves NVIDIA out. Unknown names are ignored.
 - A job moves to the next provider when the current one fails for a provider-side reason: bad or revoked key, no credit, endpoint missing, busy (429), server error, unreadable result, or taking longer than `MOTION_PROVIDER_TIMEOUT_MS` (default 480000, 8 minutes; the last provider gets all the time left of `MOTION_TIMEOUT_MS`). The unfinished remote job is cancelled so it is not billed.
 - **A safety refusal never falls through.** If a provider's screening declines the image or prompt, the job stops there; it is not shopped around to a different provider.
 - A provider that just failed is tried last for `MOTION_PROVIDER_COOLDOWN_MS` (default 120000) so the next videos do not wait on it again. Nothing is ever skipped entirely: if every provider is cooling down they are all still tried.
