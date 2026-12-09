@@ -33,6 +33,14 @@ export function selectPlugins(available, messages, { wantsLinux = false } = {}) 
   return wantsLinux ? [] : matched;
 }
 
+const HEAVY_WORK = /\b(?:add|fix|chang|writ|edit|commit|creat|build|mak|updat|refactor|implement|remov|delet|renam|code|review|debug|explain|summari[sz]|pull request)/i;
+
+/** Simple lookups go to the fast models first. Code and analysis, including a short "yes, do it" after them, keep the chosen ones. */
+export function pluginChain(messages, chain, fast, { keep = false } = {}) {
+  const recent = messages.filter(m => m?.role === 'user' && typeof m.content === 'string').slice(-2);
+  return keep || recent.some(m => HEAVY_WORK.test(m.content)) ? chain : [...new Set([...fast, ...chain])];
+}
+
 export function buildPrompt(plugins) {
   const lines = plugins.map(({ mod, name }) => `Plugin "${mod.id}" (${name}):\n` + mod.actions.map(a => `- ${a.id} [${a.risk}] ${a.description} input: {${brief(a.input)}}`).join('\n')).join('\n\n');
   return `The person has connected apps to Viora. You can use them right now through plugins. To use one, reply with ONLY one fenced block and nothing else:

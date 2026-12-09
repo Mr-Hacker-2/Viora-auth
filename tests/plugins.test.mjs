@@ -526,3 +526,12 @@ test('most active repositories are ranked by the person\'s own recent commits', 
   assert.equal(r.body.data.repositories[0].commits, 1);
   assert.ok(s.gh.state.calls.some(c => c.path.includes('/commits?author=alice')));
 });
+
+test('plugin lookups use the fast models; code work keeps the chosen ones', async () => {
+  const { pluginChain } = await import('../plugins/agent.js');
+  const say = (...t) => t.map(content => ({ role: 'user', content }));
+  assert.deepEqual(pluginChain(say('which repo have I been on the most'), ['big'], ['fast']), ['fast', 'big']);
+  assert.deepEqual(pluginChain(say('add a line to the README'), ['big'], ['fast']), ['big']);
+  assert.deepEqual(pluginChain(say('fix the login bug in my repo', 'yes do it'), ['big'], ['fast']), ['big']);
+  assert.deepEqual(pluginChain(say('list my repos'), ['big'], ['fast'], { keep: true }), ['big']);
+});

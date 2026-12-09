@@ -21,7 +21,7 @@ import { handleLabsAdmin, handleLabsPublic } from './labs-cms.js';
 import { createMotionService } from './motion.js';
 import { createPluginService } from './plugins/service.js';
 import githubPlugin from './plugins/catalog/github.js';
-import { runPluginAgent, selectPlugins, buildPrompt as pluginPrompt } from './plugins/agent.js';
+import { runPluginAgent, selectPlugins, pluginChain, buildPrompt as pluginPrompt } from './plugins/agent.js';
 import { createSiteControl } from './site-control.js';
 import { createResearchService, ResearchError, isResearchId } from './deep-research.js';
 import { createStorageAdmin } from './admin-storage.js';
@@ -2091,7 +2091,7 @@ async function chat(req, res, user) {
     if (typeof lastUser?.content === 'string') {
       const available = await plugins.chatPlugins(user).catch(() => []);
       const wanted = selectPlugins(available, msgs, { wantsLinux: linuxEngine.configured && likelyNeedsLinux(lastUser.content) });
-      if (wanted.length) return await pluginChat({ res, user, sys, msgs, modelChain, key, requestCtl, isGone: () => clientGone, temperature: 0.2, available: wanted });
+      if (wanted.length) return await pluginChat({ res, user, sys, msgs, modelChain: pluginChain(msgs, modelChain, ASSIST.flash.chain, { keep: thinkPlan.applied || b.assistant === 'math' }), key, requestCtl, isGone: () => clientGone, temperature: 0.2, available: wanted });
     }
   }
   /* Viora's own Linux computer: used only when the request looks like it needs one, the computer is online and not suspended. */
@@ -2265,7 +2265,9 @@ async function chat(req, res, user) {
     }
 
     let review = null;
-    if (draft.trim()) {
+    // Everyday Flash chat skips the second model call, so a reply finishes as soon as it is written.
+    const quickReply = b.assistant === 'flash' && !thinkPlan.applied && !sources.length && !b.page;
+    if (draft.trim() && !quickReply) {
       const questionContext = msgs.slice(-8).map(m => ({ role: m.role, content: typeof m.content === 'string' ? m.content.slice(0, 3000) : '[multimodal content]' }));
       const reviewModel = [...modelChain].reverse().find(model => model !== selectedModel) || selectedModel;
       review = await reviewAnswer(key, reviewModel, questionContext, draft, sources, b.page);
