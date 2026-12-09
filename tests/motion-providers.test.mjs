@@ -173,3 +173,48 @@ test('cancelling stops the remote job too, so it is not billed after the user ga
   assert.equal(job.status, 'cancelled');
   const cancel = h.calls.find(c => c.url.endsWith('/cancel')); assert.ok(cancel, 'the provider was told to stop'); assert.equal(cancel.method, 'PUT'); assert.equal(cancel.headers.Authorization, 'Key ' + FAL);
 });
+
+/* ---------- xAI Grok Imagine Video ---------- */
+const XAI = 'xai-secret';
+function xaiRoutes({ final = { status: 'done', video: { url: 'https://vidgen.x.ai/abc/video.mp4', duration: 4, respect_moderation: true } }, fail = 0, polls = 2 } = {}) {
+  let n = 0;
+  return rec => {
+    if (rec.method === 'POST' && rec.url === 'https://api.x.ai/v1/videos/generations') return fail ? res(fail, {}) : res(200, { request_id: 'a3d1008e-4544-40d4' });
+    if (rec.url === 'https://api.x.ai/v1/videos/a3d1008e-4544-40d4') return res(200, ++n < polls ? { status: 'pending' } : final);
+    if (rec.url === 'https://vidgen.x.ai/abc/video.mp4') return res(200, mp4, { 'content-type': 'video/mp4' });
+    return null;
+  };
+}
+
+test('xAI Grok Imagine goes first when its key is set; request shape, polling and download are right', async () => {
+  const h = harness({ XAI_API_KEY: XAI }, [xaiRoutes(), rec => nvAt(rec) ? nvOk() : null]);
+  assert.deepEqual(h.service.config().configured, ['xai', 'nvidia', 'fal', 'replicate']);
+  const job = await h.run({ ...body, seconds: 6, quality: '720' });
+  assert.equal(job.status, 'done'); assert.equal(job.provider.id, 'xai'); assert.ok(job.video.equals(mp4)); assert.equal(h.hits('https://ai.api.nvidia.com').length, 0, 'NVIDIA was not needed');
+  const post = h.calls.find(c => c.method === 'POST');
+  assert.equal(post.headers.Authorization, 'Bearer ' + XAI);
+  assert.deepEqual(post.body, { model: 'grok-imagine-video-1.5', prompt: body.prompt, image: { url: body.image }, duration: 6, resolution: '720p', generate_audio: false });
+  assert.ok(h.calls.filter(c => c.url.includes('/v1/videos/a3d')).every(c => c.headers.Authorization === 'Bearer ' + XAI));
+  assert.equal(h.calls.find(c => c.url.includes('vidgen.x.ai')).headers.Authorization, undefined, 'the xAI key is never sent to the file host');
+  assert.equal(job.options.seconds, 6);
+});
+
+test('xAI fails or is unavailable → NVIDIA, then the rest, take over; a model without 1.5 gets no audio flag', async () => {
+  const h = harness({ XAI_API_KEY: XAI, XAI_VIDEO_MODEL: 'grok-imagine-video' }, [xaiRoutes({ fail: 403 }), rec => nvAt(rec) ? res(404, 'x') : null, falRoutes()]);
+  const job = await h.run();
+  assert.equal(job.status, 'done'); assert.equal(job.provider.id, 'fal');
+  assert.deepEqual(job.attempts.map(a => [a.provider, a.code]), [['xai', 'provider_auth'], ['nvidia', 'provider_unavailable'], ['fal', undefined]]);
+  assert.ok(!('generate_audio' in h.calls[0].body));
+});
+
+test('xAI moderation and failures: refusals are final and not refunded; other failures fall through', async () => {
+  for (const final of [{ status: 'done', video: { url: 'https://vidgen.x.ai/abc/video.mp4', respect_moderation: false } }, { status: 'failed', error: 'Content moderation: input rejected' }]) {
+    const h = harness({ XAI_API_KEY: XAI }, [xaiRoutes({ final }), rec => nvAt(rec) ? nvOk() : null]);
+    const job = await h.run(); assert.equal(job.error.code, 'rejected_by_safety'); assert.equal(h.hits('https://ai.api.nvidia.com').length, 0); assert.equal(h.used(), 1);
+  }
+  const h = harness({ XAI_API_KEY: XAI }, [xaiRoutes({ final: { status: 'expired' } }), rec => nvAt(rec) ? nvOk() : null]);
+  assert.equal((await h.run()).provider.id, 'nvidia');
+  const evil = harness({ XAI_API_KEY: XAI, MOTION_PROVIDERS: 'xai' }, [xaiRoutes({ final: { status: 'done', video: { url: 'https://evil.example/v.mp4' } } })]);
+  const bad = await evil.run(); assert.equal(bad.status, 'failed'); assert.ok(!evil.calls.some(c => c.url.includes('evil.example')));
+  assert.ok(!harness({ XAI_API_KEY: XAI, XAI_VIDEO_MODEL: '../x' }, []).service.config().configured.includes('xai'), 'a malformed model name is ignored');
+});
