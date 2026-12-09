@@ -558,3 +558,31 @@ test('a delete with the wrong owner is refused before approval, with the likely 
   assert.ok(!r.body.needsConfirmation);
   assert.match(r.body.error.message, /Did you mean alice\/site\?/);
 });
+
+test('chat agent: a delete is only offered for what the latest message names, not one carried over from earlier', async t => {
+  const s = await setup(); t.after(s.close);
+  await s.connect('alice');
+  const user = { email: 'alice@example.com' };
+  const available = await s.service.chatPlugins(user);
+  const del = repo => '```viora-plugin\n' + JSON.stringify({ plugin: 'github', action: 'delete_repository', input: { owner: 'alice', repo } }) + '\n```';
+  const messages = [{ role: 'user', content: 'Delete the repository alice/site' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'Delete alice/api' }];
+  const run = async replies => { const events = []; const out = await runPluginAgent({ service: s.service, user, plugins: available, messages, callModel: async () => replies.shift(), emit: e => events.push(e) }); return { out, events }; };
+  const stale = await run([del('site'), 'Done.']);
+  assert.equal(stale.events.length, 0);
+  assert.match(stale.out.text, /Nothing was deleted/);
+  const corrected = await run([del('site'), del('api')]);
+  assert.equal(corrected.events.length, 1);
+  assert.equal(corrected.events[0].viora_plugin_call.confirmation.requireText, 'alice/api');
+  assert.ok(!s.gh.state.calls.some(c => c.method === 'DELETE' && c.path.startsWith('/repos/')));
+});
+
+test('naming a delete target: full names must match in full', async () => {
+  const { namedInLatest } = await import('../plugins/agent.js');
+  const said = content => [{ role: 'user', content }];
+  const profile = { name: 'Mr-Hacker-2', full: 'Mr-Hacker-2/Mr-Hacker-2' };
+  assert.equal(namedInLatest(said('Delete Mr-Hacker-2/Youtube'), profile), false);
+  assert.equal(namedInLatest(said('Delete Mr-Hacker-2/Youtube.'), { name: 'Youtube', full: 'Mr-Hacker-2/Youtube' }), true);
+  assert.equal(namedInLatest(said('delete my youtube repo'), { name: 'Youtube', full: 'Mr-Hacker-2/Youtube' }), true);
+  assert.equal(namedInLatest(said('delete https://github.com/Mr-Hacker-2/Youtube'), { name: 'Youtube', full: 'Mr-Hacker-2/Youtube' }), true);
+  assert.equal(namedInLatest(said('yes do it'), profile), false);
+});

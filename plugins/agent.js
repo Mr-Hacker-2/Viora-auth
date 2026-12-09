@@ -41,6 +41,18 @@ export function pluginChain(messages, chain, fast, { keep = false } = {}) {
   return keep || recent.some(m => HEAVY_WORK.test(m.content)) ? chain : [...new Set([...fast, ...chain])];
 }
 
+/**
+ * Whether the person's latest message names this target. Models can carry a target over from earlier in the chat, so a delete
+ * is never offered for anything the person did not just name. "owner/name" in the message must match in full.
+ */
+export function namedInLatest(messages, { name, full }) {
+  const latest = messages.filter(m => m?.role === 'user' && typeof m.content === 'string').at(-1)?.content || '';
+  const words = latest.toLowerCase().replace(/(?:https?:\/\/)?(?:www\.)?github\.com\//g, '').split(/[^a-z0-9._\/-]+/).map(w => w.replace(/\.+$/, '').replace(/\.git$|\/+$/g, '')).filter(Boolean);
+  if (!full) return words.includes(name.toLowerCase());
+  const paths = words.filter(w => w.includes('/'));
+  return paths.length ? paths.includes(full.toLowerCase()) : words.includes(name.toLowerCase());
+}
+
 export function buildPrompt(plugins) {
   const lines = plugins.map(({ mod, name }) => `Plugin "${mod.id}" (${name}):\n` + mod.actions.map(a => `- ${a.id} [${a.risk}] ${a.description} input: {${brief(a.input)}}`).join('\n')).join('\n\n');
   return `The person has connected apps to Viora. You can use them right now through plugins. To use one, reply with ONLY one fenced block and nothing else:
@@ -89,9 +101,20 @@ export async function runPluginAgent({ service, user, plugins, messages, callMod
       emit({ viora_plugin_call: { plugin: entry.mod.id, pluginName: entry.name, action: action.id, title: action.title, risk: action.risk, status: 'not_connected' } });
       return { text: `${entry.name} is not connected yet, so I can't do that. Use the Connect ${entry.name} button below, then ask again.` };
     }
+    if (action.mustBeNamed) {
+      const input = entry.mod.prepareInput ? entry.mod.prepareInput(call.input) : call.input;
+      const target = action.mustBeNamed(input);
+      if (!target.name || !namedInLatest(messages, { name: String(target.name), full: target.full && String(target.full) })) {
+        const error = `Refused: the person's latest message does not name ${target.full || target.name}. Use exactly what their latest message names, or ask them for the full name.`;
+        failures.set(`${entry.mod.id}.${action.id}`, `${entry.name} · ${action.title} was stopped because your last message did not name ${target.full || target.name}. Nothing was deleted.`);
+        history.push({ role: 'assistant', content: reply }, { role: 'user', content: `[viora-plugin-result] ${JSON.stringify({ ok: false, error })}` });
+        continue;
+      }
+    }
     const out = await service.execute({ user, pluginId: entry.mod.id, actionId: action.id, input: call.input, source: 'chat' });
     const base = { plugin: entry.mod.id, pluginName: entry.name, action: action.id, title: action.title, risk: action.risk };
     if (out.needsConfirmation) {
+      failures.delete(`${entry.mod.id}.${action.id}`);
       emit({ viora_plugin_call: { ...base, status: 'needs_confirmation', confirmation: out.needsConfirmation } });
       return { text: `I have not done this yet. Please review it below and press Confirm if it is right:\n\n**${out.needsConfirmation.summary}**` };
     }

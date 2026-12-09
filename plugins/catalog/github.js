@@ -319,6 +319,7 @@ export const actions = [
     input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'branch'], properties: { ...repoProps, branch: { type: 'string', pattern: BRANCH } } },
     output: { type: 'object', properties: { deleted: { type: 'string' } } },
     summarize: i => `Delete branch ${i.branch} in ${i.owner}/${i.repo}. Commits that are only on this branch will be lost.`,
+    mustBeNamed: i => ({ name: i.branch }),
     async execute(ctx, input) {
       const what = 'delete this branch';
       const { default_branch: main } = await gh(ctx, repoPath(input), { what });
@@ -343,6 +344,7 @@ export const actions = [
     output: { type: 'object', properties: { deleted: { type: 'string' } } },
     summarize: i => `PERMANENTLY DELETE the repository ${i.owner}/${i.repo}, including its code, issues and pull requests`,
     requireText: i => `${i.owner}/${i.repo}`,
+    mustBeNamed: i => ({ name: i.repo, full: `${i.owner}/${i.repo}` }),
     // Checked before the person is asked to approve, so they are never asked to approve a repository that is not there.
     async precheck(ctx, input) {
       try { await gh(ctx, repoPath(input), { what: 'view this repository' }); }
