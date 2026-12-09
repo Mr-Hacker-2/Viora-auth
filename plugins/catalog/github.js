@@ -154,6 +154,27 @@ export const actions = [
     }
   },
   {
+    id: 'most_active_repositories', title: 'Find your most active repositories', risk: 'read', description: 'Rank repositories by how many commits the person made recently. Use for "which repo have I worked on / been on the most".',
+    input: { type: 'object', additionalProperties: false, properties: { days: limitProp(365, 90) } },
+    output: { type: 'object', properties: { days: { type: 'integer' }, checked: { type: 'integer' }, unchecked: { type: 'integer' }, total: { type: 'integer' }, repositories: { type: 'array', items: { type: 'object', properties: { ...repoOut.properties, commits: { type: 'integer' } } } } } },
+    async execute(ctx, input) {
+      const { login } = await gh(ctx, '/user', { what: 'read your account name' });
+      const all = await actions.find(a => a.id === 'list_repositories').execute(ctx, { limit: 100 });
+      const since = new Date(Date.now() - input.days * 864e5).toISOString();
+      // Repositories come newest push first, so one with no push in the period cannot hold a commit from it.
+      const recent = all.repositories.filter(r => r.updated_at >= since), checked = recent.slice(0, 30), counted = [];
+      for (let i = 0; i < checked.length; i += 6) counted.push(...await Promise.all(checked.slice(i, i + 6).map(async r => {
+        const [owner, repo] = r.full_name.split('/');
+        try {
+          const list = await gh(ctx, `${repoPath({ owner, repo })}/commits`, { query: { author: login, since, per_page: 100 }, what: 'view commits' });
+          return { ...r, commits: list.length };
+        } catch (error) { if (error.code !== 'conflict') throw error; return { ...r, commits: 0 }; } // an empty repository
+      })));
+      const ranked = counted.filter(r => r.commits).sort((a, b) => b.commits - a.commits).slice(0, 5);
+      return { days: input.days, checked: checked.length, unchecked: recent.length - checked.length, total: ranked.length, repositories: ranked };
+    }
+  },
+  {
     id: 'get_repository', title: 'View repository information', risk: 'read', description: 'Show details about one repository: description, language, default branch, counts and topics.',
     input: { type: 'object', additionalProperties: false, required: repoRequired, properties: repoProps },
     output: { type: 'object', properties: { ...repoOut.properties, topics: { type: 'array', items: { type: 'string' } }, license: { type: 'string' }, forks: { type: 'integer' }, created_at: { type: 'string' } } },
