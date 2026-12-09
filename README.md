@@ -230,7 +230,7 @@ When the secondary Backblaze account is configured (`B2_SECONDARY_*` or `B2_BACK
 `POST /api/motion/generate` starts an image-to-video job on NVIDIA Cosmos3 Nano (`POST https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano`, `model_mode: image2video`). Other routes: `GET /api/motion/status`, `POST /api/motion/prompt` (Viora Flash prompt helper: improve, expand, ideas, tips), `GET /api/motion/jobs/:id`, `GET /api/motion/jobs/:id/video`, `DELETE /api/motion/jobs/:id`. All require a signed-in user. Jobs, videos and usage counters live in memory and reset on restart.
 
 - `NVIDIA_VIDEO_KEY`: optional; falls back to `NVIDIA_API_KEY`. Never sent to the browser.
-- `NVIDIA_VIDEO_URL`, `NVIDIA_VIDEO_STATUS_URL`: optional endpoint overrides.
+- `NVIDIA_VIDEO_URL`, `NVIDIA_VIDEO_STATUS_URL`: optional endpoint overrides. The default Cosmos3 Nano hosted route is `https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano`; if it answers 404, check this override and confirm the NVIDIA account has Public API Endpoints access enabled. NVIDIA's model playground can work even when API endpoint access is unavailable.
 - Credits: the cost is the "Viora Motion" feature in Admin → Credits (default 5), charged like other features; administrators and premium are exempt, and credits are returned if a video fails.
 - `MOTION_DISABLED`: set to `1` to switch the feature off.
 - `MOTION_DAILY_LIMIT` (6 per user), `MOTION_GLOBAL_DAILY_LIMIT` (200), `MOTION_MAX_CONCURRENT` (2), `MOTION_COOLDOWN_MS` (15000), `MOTION_TIMEOUT_MS` (720000), `MOTION_POLL_MS` (3000), `MOTION_MAX_IMAGE_BYTES` (4 MB), `MOTION_PROMPT_PER_MINUTE` (15).

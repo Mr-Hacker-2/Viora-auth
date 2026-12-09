@@ -152,6 +152,7 @@ test('NVIDIA errors become helpful messages; secrets never reach the browser; on
     } finally { f.stop(); nv.server.close(); }
   }
   assert.equal(mapProviderStatus(401).status, 503, 'an upstream auth failure is reported as the service being unavailable, not as the user’s fault');
+  assert.match(mapProviderStatus(404).message, /endpoint URL.*Public API Endpoints access/i, '404s point operators to endpoint routing and NVIDIA account access');
 });
 
 test('unreachable NVIDIA is reported without crashing', async () => {
