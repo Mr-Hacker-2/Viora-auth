@@ -203,6 +203,7 @@ export function createPluginService({
       if (rec.status === 'needs_reconnect') return { ok: false, notConnected: { pluginId: mod.id, name: mod.name, reconnect: true }, error: { code: 'reauthorization_required', message: `${mod.name} needs to be reconnected.` }, status: 401 };
       if (action.risk === 'write' && !confirmed) {
         action.check?.(clean);
+        await action.precheck?.(contextFor(uid, mod), clean);
         const summary = action.summarize ? action.summarize(clean) : `${action.title}`;
         const token = sign({ t: 'pconf', u: uid, p: mod.id, a: action.id, i: clean, n: crypto.randomUUID(), exp: now() + 10 * MINUTE });
         return { ok: false, needsConfirmation: { token, plugin: mod.id, action: action.id, title: action.title, summary: cleanText(summary, 400), ...(action.preview ? { preview: action.preview(clean) } : {}), ...(action.requireText ? { requireText: action.requireText(clean) } : {}), expiresInSeconds: 600 }, status: 202 };

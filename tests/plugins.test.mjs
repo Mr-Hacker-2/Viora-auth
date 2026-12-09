@@ -549,3 +549,12 @@ test('deleting a repository needs the typed name; nothing is deleted without it'
   assert.equal((await s.json('alice', 'POST', '/api/plugins/confirm', { token, typed: 'alice/site' })).body.ok, true);
   assert.equal(deletes(), 1);
 });
+
+test('a delete with the wrong owner is refused before approval, with the likely name', async t => {
+  const s = await setup(); t.after(s.close);
+  await s.connect('alice');
+  const r = await s.json('alice', 'POST', '/api/plugins/github/actions/delete_repository', { input: { owner: 'someone-else', repo: 'site' } });
+  assert.equal(r.status, 404);
+  assert.ok(!r.body.needsConfirmation);
+  assert.match(r.body.error.message, /Did you mean alice\/site\?/);
+});
