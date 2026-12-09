@@ -7,7 +7,7 @@ import { createMotionService } from '../motion.js';
 const png = () => { const b = Buffer.alloc(64); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(b); b.writeUInt32BE(13, 8); b.write('IHDR', 12); b.writeUInt32BE(640, 16); b.writeUInt32BE(360, 20); return b; };
 const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(300, 7)]);
 const NV = 'nvapi-secret', FAL = 'fal-secret', REP = 'r8_secret';
-const ENV = { NVIDIA_API_KEY: NV, FAL_KEY: FAL, REPLICATE_API_TOKEN: REP, MOTION_COOLDOWN_MS: '0', MOTION_POLL_MS: '50' };
+const ENV = { MOTION_PROVIDERS: 'nvidia,fal,replicate', NVIDIA_API_KEY: NV, FAL_KEY: FAL, REPLICATE_API_TOKEN: REP, MOTION_COOLDOWN_MS: '0', MOTION_POLL_MS: '50' };
 const body = { image: 'data:image/png;base64,' + png().toString('base64'), prompt: 'The camera slowly pushes in while clouds drift past', seconds: 4, quality: '480', aspect: 'auto' };
 const user = { email: 'ann@example.test' };
 
@@ -172,4 +172,14 @@ test('cancelling stops the remote job too, so it is not billed after the user ga
   await h.settle(job); await new Promise(r => setTimeout(r, 50));
   assert.equal(job.status, 'cancelled');
   const cancel = h.calls.find(c => c.url.endsWith('/cancel')); assert.ok(cancel, 'the provider was told to stop'); assert.equal(cancel.method, 'PUT'); assert.equal(cancel.headers.Authorization, 'Key ' + FAL);
+});
+
+test('default: NVIDIA only. Backup providers stay off unless MOTION_PROVIDERS lists them, even when their keys are set', async () => {
+  const h = harness({ MOTION_PROVIDERS: '' }, [rec => nvAt(rec) ? res(503) : null, falRoutes(), repRoutes()]);
+  assert.deepEqual(h.service.config().order, ['nvidia']); assert.deepEqual(h.service.config().configured, ['nvidia']);
+  const job = await h.run();
+  assert.equal(job.status, 'failed', 'an NVIDIA failure is reported, not hidden behind another provider');
+  assert.equal(h.calls.filter(c => !nvAt(c)).length, 0, 'no request ever goes to fal.ai or Replicate');
+  const ok = harness({ MOTION_PROVIDERS: '' }, [rec => nvAt(rec) ? nvOk() : null]);
+  assert.equal((await ok.run()).provider.id, 'nvidia');
 });
