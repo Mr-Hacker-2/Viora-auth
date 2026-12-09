@@ -43,7 +43,7 @@ function mapError(status, headers, body, what) {
 }
 
 /** One authenticated GitHub call. A 401 triggers exactly one refresh-and-retry through ctx.refresh(). */
-async function gh(ctx, path, { method = 'GET', query, body, what = 'do that' } = {}) {
+async function gh(ctx, path, { method = 'GET', query, body, what = 'do that', accept = 'application/vnd.github+json' } = {}) {
   const { api } = urls(ctx.env);
   const url = new URL(api + path);
   for (const [k, v] of Object.entries(query || {})) if (v !== undefined && v !== '') url.searchParams.set(k, String(v));
@@ -51,7 +51,7 @@ async function gh(ctx, path, { method = 'GET', query, body, what = 'do that' } =
     try {
       return await ctx.fetch(url, {
         method, signal: AbortSignal.timeout(15000),
-        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', Authorization: `Bearer ${token}`, 'User-Agent': 'Viora-Plugins/1.0', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        headers: { Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', Authorization: `Bearer ${token}`, 'User-Agent': 'Viora-Plugins/1.0', ...(body ? { 'Content-Type': 'application/json' } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {})
       });
     } catch (error) { throw new PluginError('network_error', error?.name === 'TimeoutError' ? 'GitHub did not answer in time.' : 'Could not reach GitHub.', 502); }
@@ -75,6 +75,7 @@ const limitProp = (max, def) => ({ type: 'integer', minimum: 1, maximum: max, de
 const BRANCH = '^(?![-/])(?!.*(?:\\.\\.|//))[A-Za-z0-9._/-]{1,100}(?<![/.])$';
 const MAX_CHANGE_CHARS = 40000;
 const MAX_REWRITE_BYTES = 12000;
+const READ_CHARS = 20000; // one page of a file; small enough to reach the model whole
 const bad = message => new PluginError('invalid_input', message, 400);
 
 /** Everything about a change that can be checked before the person is asked to confirm it, and again before it runs. */
@@ -112,7 +113,10 @@ async function nextContent(ctx, input, file, ref) {
   const raw = Buffer.from(current.content, 'base64');
   if (raw.includes(0)) throw bad(`${file.path} is a binary file.`);
   let body = raw.toString('utf8');
-  for (const { find, replace } of file.edits) {
+  const crlf = body.includes('\r\n');
+  const eol = s => crlf ? s.replace(/\r?\n/g, '\r\n') : s;
+  for (const edit of file.edits) {
+    const find = eol(edit.find), replace = eol(edit.replace);
     const parts = body.split(find);
     if (parts.length !== 2) throw bad(`An edit to ${file.path} must match exactly one place; it matched ${parts.length - 1}. Read the file again.`);
     body = parts.join(replace);
@@ -196,18 +200,50 @@ export const actions = [
     }
   },
   {
-    id: 'read_file', title: 'Read file contents', risk: 'read', description: 'Read a text file from a repository (up to 200 KB; long files are cut and marked).',
-    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'path'], properties: { ...repoProps, path: { type: 'string', minLength: 1, maxLength: 300 }, ref: text(200, 'Branch, tag or commit; default branch if empty') } },
-    output: { type: 'object', properties: { path: { type: 'string' }, size: { type: 'integer' }, truncated: { type: 'boolean' }, content: { type: 'string' }, url: { type: 'string' } } },
+    id: 'read_file', title: 'Read file contents', risk: 'read', description: 'Read a text file from a repository. A long file comes in parts: when "next_start_line" is returned, call again with it as "start_line".',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'path'], properties: { ...repoProps, path: { type: 'string', minLength: 1, maxLength: 300 }, ref: text(200, 'Branch, tag or commit; default branch if empty'), start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 } } },
+    output: { type: 'object', properties: { path: { type: 'string' }, size: { type: 'integer' }, truncated: { type: 'boolean' }, content: { type: 'string' }, url: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' }, total_lines: { type: 'integer' }, next_start_line: { type: 'integer' } } },
     async execute(ctx, input) {
       const data = await gh(ctx, `${repoPath(input)}/contents/${cleanPath(input.path)}`, { query: { ref: input.ref }, what: 'read this file' });
       if (Array.isArray(data)) throw new PluginError('is_directory', 'That path is a folder. Use browse files instead.', 400);
+      if ((data.size || 0) > 1024 * 1024) throw new PluginError('file_too_large', 'That file is larger than 1 MB, so Viora will not read it.', 413);
       if (data.type !== 'file' || data.encoding !== 'base64') throw new PluginError('unsupported_file', 'Viora can only read regular text files.', 400);
-      if ((data.size || 0) > 200 * 1024) throw new PluginError('file_too_large', 'That file is larger than 200 KB, so Viora will not read it.', 413);
       const raw = Buffer.from(String(data.content || ''), 'base64');
       if (raw.includes(0)) throw new PluginError('binary_file', 'That looks like a binary file, which Viora cannot read as text.', 415);
-      const body = raw.toString('utf8');
-      return { path: data.path, size: data.size ?? raw.length, truncated: body.length > 24000, content: body.slice(0, 24000), url: data.html_url };
+      const lines = raw.toString('utf8').split('\n');
+      const start = input.start_line || 1, last = Math.min(lines.length, input.end_line || lines.length);
+      if (start > last) throw bad(`${input.path} has ${lines.length} lines.`);
+      let end = start, chars = lines[start - 1].length;
+      while (end < last && chars + lines[end].length + 1 <= READ_CHARS) chars += lines[end++].length + 1;
+      const cut = chars > READ_CHARS; // a single enormous line, such as minified code
+      return {
+        path: data.path, size: data.size ?? raw.length, truncated: cut || end < last, content: lines.slice(start - 1, end).join('\n').slice(0, READ_CHARS), url: data.html_url,
+        start_line: start, end_line: end, total_lines: lines.length, ...(end < last ? { next_start_line: end + 1 } : {})
+      };
+    }
+  },
+  {
+    id: 'find_files', title: 'Find files', risk: 'read', description: 'Find files anywhere in a repository by part of their path or name. Leave "query" empty to see the whole file tree.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, query: text(200, 'Part of a file path or name'), ref: text(200, 'Branch, tag or commit; default branch if empty') } },
+    output: { type: 'object', properties: { total: { type: 'integer' }, incomplete: { type: 'boolean' }, paths: { type: 'array', items: { type: 'string' } } } },
+    async execute(ctx, input) {
+      const what = 'browse these files';
+      const ref = input.ref || (await gh(ctx, repoPath(input), { what })).default_branch;
+      const data = await gh(ctx, `${repoPath(input)}/git/trees/${encodeURIComponent(ref)}`, { query: { recursive: 1 }, what });
+      const q = String(input.query || '').toLowerCase();
+      const found = (data.tree || []).filter(e => e.type === 'blob' && e.path.toLowerCase().includes(q)).map(e => e.path);
+      return { total: found.length, incomplete: !!data.truncated || found.length > 300, paths: found.slice(0, 300) };
+    }
+  },
+  {
+    id: 'search_code', title: 'Search code', risk: 'read', description: 'Search the text of one repository\'s default branch for a word, name or phrase, to find which files to read.',
+    input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'query'], properties: { ...repoProps, query: { type: 'string', minLength: 2, maxLength: 200 } } },
+    output: { type: 'object', properties: { total: { type: 'integer' }, results: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, matches: { type: 'array', items: { type: 'string' } } } } } } },
+    async execute(ctx, input) {
+      // Sent as one quoted phrase, so the text cannot add search qualifiers that reach outside this repository.
+      const q = `"${input.query.replace(/["\\]/g, ' ')}" repo:${input.owner}/${input.repo}`;
+      const data = await gh(ctx, '/search/code', { query: { q, per_page: 15 }, accept: 'application/vnd.github.text-match+json', what: 'search this code' });
+      return { total: data.total_count ?? 0, results: (data.items || []).map(i => ({ path: i.path, matches: (i.text_matches || []).slice(0, 2).map(m => clip(m.fragment, 300)) })) };
     }
   },
   {
@@ -309,7 +345,12 @@ export const actions = [
       if (input.pr_title) {
         // The commit is already saved, so a pull request failure is reported beside it rather than as a failed commit.
         try { out.pull_request_url = (await gh(ctx, `${base}/pulls`, { method: 'POST', body: { title: input.pr_title, body: input.pr_body, head: input.branch, base: main }, what: 'open pull requests here' })).html_url; }
-        catch (error) { out.pull_request_error = error.message; }
+        catch (error) {
+          // A follow-up commit to a branch that already has a pull request updates it; point at that one.
+          const open = await gh(ctx, `${base}/pulls`, { query: { head: `${input.owner}:${input.branch}`, state: 'open' }, what: 'list pull requests' }).catch(() => null);
+          if (open?.[0]?.html_url) out.pull_request_url = open[0].html_url;
+          else out.pull_request_error = error.message;
+        }
       }
       return out;
     }
@@ -392,6 +433,19 @@ export const actions = [
   }
 ];
 
+/** How to do good work with these actions. Added to the chat prompt only when GitHub is in play. */
+const GUIDE = `How to work with GitHub well:
+- Know the repository first. If the person gave no owner, call list_repositories and use the matching full name. Never guess an owner, path or branch.
+- Locate before reading: search_code for a name or visible text, find_files for a file name. If search finds nothing, try find_files; search covers only the default branch.
+- Read before editing. Read every part of a file you will change (follow next_start_line, or use start_line/end_line). To continue work on a branch, pass it as "ref".
+- Edit with small "edits": copy "find" exactly from what you read, including indentation, with just enough lines to occur once. Use "content" only for new or small files. Never replace code with "..." or "rest unchanged".
+- Make the smallest change that does what was asked, in the style of the surrounding code. Check other places that use what you changed.
+- One commit_files call per change, with all its files. Branch names like fix/login-button or feat/dark-mode. The message says what changed in one line.
+- Always give "pr_title" and "pr_body" for a new branch. The body says what changed, why, and how to check it. For follow-up changes, commit to the same branch so the pull request updates.
+- You cannot run code or tests, and cannot merge. Say the change is untested and that the person reviews and merges it.
+- If an edit does not match, read the file again and retry with the exact text.
+- To review a pull request, use summarize_pull_request, then point out real problems with the file name; say if a diff was shortened.`;
+
 /** Models often write "owner/repo" in one field; accept it, then validation applies as usual. */
 export function prepareInput(input) {
   const out = { ...(input || {}) };
@@ -423,7 +477,7 @@ export default {
   longDescription: 'Viora connects through a GitHub App. You choose which repositories to share when you install it, and you can change that at any time in GitHub. Viora never gets access to anything you did not share, asks for your confirmation before anything is created, committed, commented, closed or deleted.',
   auth: { type: 'oauth2', provider: 'github-app' },
   keywords: /\b(?:github|repo|repos|repositor(?:y|ies)|pull requests?|prs?|commits?|(?:open|closed|my|list|new|create(?: an?)?|file an?) issues?|issue #?\d+)\b|\breadme\b.*\b[\w-]+\/[\w.-]+/i,
-  permissions, actions, prepareInput,
+  permissions, actions, prepareInput, guide: GUIDE,
   oauth: {
     configured: env => { const c = creds(env); return !!(c.id && c.secret); },
     authorizeUrl({ env, state, redirectUri }) {
