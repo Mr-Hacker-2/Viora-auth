@@ -72,6 +72,140 @@ const prOut = { type: 'object', properties: { number: { type: 'integer' }, title
 const prSummary = (p, withBody = false) => ({ number: p.number, title: clip(p.title, 200), state: p.state, draft: !!p.draft, merged: !!p.merged, author: user(p.user), head: p.head?.label || p.head?.ref || '', base: p.base?.ref || '', additions: p.additions, deletions: p.deletions, changed_files: p.changed_files, commits: p.commits, comments: (p.comments ?? 0) + (p.review_comments ?? 0), created_at: p.created_at, updated_at: p.updated_at, url: p.html_url, ...(withBody ? { body: clip(p.body, 4000) } : {}) });
 const limitProp = (max, def) => ({ type: 'integer', minimum: 1, maximum: max, default: def });
 
+/* ---------- project analysis helpers (pure, exported for the tests) ----------
+   These read only the file tree and diffs GitHub already returns. They never guess what a file does: they group paths and
+   let the model read the files it needs. */
+const IGNORE_DIR = /(?:^|\/)(?:node_modules|bower_components|vendor|dist|build|out|coverage|\.next|\.nuxt|\.svelte-kit|target|__pycache__|\.venv|venv|\.git|\.hg|\.svn|\.idea|\.vscode|\.cache|Pods|\.terraform)\//i;
+const BINARY_EXT = new Set('png jpg jpeg gif webp avif bmp ico pdf zip gz tar tgz bz2 7z rar jar war exe dll so dylib class pyc pyo o a mp3 mp4 mov avi mkv wav flac ogg webm woff woff2 ttf otf eot psd ai sketch xlsx xls docx doc pptx ppt sqlite db wasm'.split(' '));
+const LANGS = {
+  js: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', jsx: 'JavaScript', ts: 'TypeScript', tsx: 'TypeScript',
+  py: 'Python', rb: 'Ruby', go: 'Go', rs: 'Rust', java: 'Java', kt: 'Kotlin', swift: 'Swift', php: 'PHP', cs: 'C#',
+  c: 'C', h: 'C', cpp: 'C++', cc: 'C++', hpp: 'C++', m: 'Objective-C', scala: 'Scala', sh: 'Shell', bash: 'Shell',
+  css: 'CSS', scss: 'SCSS', html: 'HTML', vue: 'Vue', svelte: 'Svelte', sql: 'SQL', json: 'JSON', md: 'Markdown',
+  yml: 'YAML', yaml: 'YAML', toml: 'TOML', dart: 'Dart', ex: 'Elixir', exs: 'Elixir', lua: 'Lua', r: 'R', jl: 'Julia',
+  hs: 'Haskell', clj: 'Clojure', zig: 'Zig'
+};
+const MANIFESTS = /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements\.txt|pyproject\.toml|Pipfile|go\.mod|Cargo\.toml|Cargo\.lock|pom\.xml|build\.gradle(?:\.kts)?|Gemfile(?:\.lock)?|composer\.json|Dockerfile|docker-compose\.ya?ml|Makefile|README(?:\.[a-z]+)?|tsconfig\.json|\.nvmrc)$/i;
+const TEST_PATH = /(?:^|\/)(?:tests?|__tests__|spec|e2e)\//i;
+const TEST_FILE = /\.(?:test|spec)\.[a-z]+$/i;
+
+/** File-tree summary: counts, main languages, busiest folders, manifests and test files. Skips build output and binaries. */
+export function summarizeTree(entries, { maxEntries = 20000, topDirs = 12, topLanguages = 12, maxManifests = 25 } = {}) {
+  const list = Array.isArray(entries) ? entries : [];
+  const out = { files: 0, folder_count: 0, scanned: 0, ignored: 0, binary: 0, test_files: 0, languages: [], directories: [], manifests: [], truncated: list.length > maxEntries };
+  const byLang = new Map(), byDir = new Map(), manifests = new Set();
+  for (const entry of list.slice(0, maxEntries)) {
+    const path = String(entry?.path || '');
+    if (!path) continue;
+    out.scanned++;
+    if (entry.type === 'tree') { out.folder_count++; continue; }
+    if (entry.type !== 'blob') continue;
+    if (IGNORE_DIR.test(path + '/')) { out.ignored++; continue; }
+    const name = path.split('/').pop();
+    const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+    if (BINARY_EXT.has(ext)) { out.binary++; continue; }
+    out.files++;
+    if (TEST_PATH.test(path) || TEST_FILE.test(path)) out.test_files++;
+    const lang = LANGS[ext] || (ext ? ext.toUpperCase() : 'Other');
+    byLang.set(lang, (byLang.get(lang) || 0) + 1);
+    const segments = path.split('/');
+    const top = segments.length > 1 ? segments[0] : '.';
+    byDir.set(top, (byDir.get(top) || 0) + 1);
+    if (MANIFESTS.test(name)) manifests.add(path);
+  }
+  const share = n => out.files ? Math.round((n / out.files) * 1000) / 10 : 0;
+  out.languages = [...byLang].sort((a, b) => b[1] - a[1]).slice(0, topLanguages).map(([name, files]) => ({ name, files, share: share(files) }));
+  out.directories = [...byDir].sort((a, b) => b[1] - a[1]).slice(0, topDirs).map(([path, files]) => ({ path, files }));
+  out.manifests = [...manifests].slice(0, maxManifests);
+  return out;
+}
+
+const RISK = [
+  { id: 'secrets', why: 'may hold secrets or credentials', re: /(?:^|\/)(?:\.env(?:\.[\w-]+)?|\.npmrc|\.pypirc|\.netrc|id_rsa|id_ed25519|secrets?\.(?:json|ya?ml|txt))$/i },
+  { id: 'ci', why: 'changes continuous integration', re: /^\.github\/workflows\//i },
+  { id: 'auth', why: 'touches sign-in, sessions or tokens', re: /(?:auth|login|signin|session|passkey|oauth|token|password)/i },
+  { id: 'data', why: 'touches stored, migrated or backed-up data', re: /(?:migration|schema|database|\bdb\b|storage|backup|b2\.js)/i },
+  { id: 'dependencies', why: 'changes dependencies', re: /(?:^|\/)(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements\.txt|go\.mod|Cargo\.lock|Cargo\.toml|Gemfile\.lock)$/i },
+  { id: 'money', why: 'touches credits, billing or prices', re: /(?:credit|billing|payment|invoice|price)/i },
+  { id: 'deploy', why: 'changes deployment configuration', re: /(?:Dockerfile|render\.ya?ml|Procfile|vercel\.json|netlify\.toml|fly\.toml)$/i }
+];
+
+/** Totals, per-status counts, the riskiest paths and a bounded file list from a GitHub compare or PR file list. */
+export function diffSummary(files, { maxFiles = 40, patchChars = 1200 } = {}) {
+  const list = (Array.isArray(files) ? files : []).filter(f => f && typeof f.filename === 'string');
+  const byStatus = {};
+  let additions = 0, deletions = 0, binary = 0;
+  const risky = [];
+  for (const f of list) {
+    const status = f.status || 'modified';
+    byStatus[status] = (byStatus[status] || 0) + 1;
+    additions += Number(f.additions) || 0;
+    deletions += Number(f.deletions) || 0;
+    if (!f.patch) binary++;
+    const reasons = RISK.filter(r => r.re.test(f.filename)).map(r => ({ id: r.id, why: r.why }));
+    if (reasons.length) risky.push({ path: f.filename, changes: (Number(f.additions) || 0) + (Number(f.deletions) || 0), reasons });
+  }
+  risky.sort((a, b) => b.changes - a.changes);
+  return {
+    changed_files: list.length, additions, deletions, binary_files: binary, by_status: byStatus,
+    risky: risky.slice(0, 20), truncated: list.length > maxFiles,
+    files: list.slice(0, maxFiles).map(f => ({ path: f.filename, previous_path: f.previous_filename || '', status: f.status || 'modified', additions: Number(f.additions) || 0, deletions: Number(f.deletions) || 0, patch: clip(f.patch || '', patchChars) }))
+  };
+}
+
+const STAGE_LABELS = { ui: 'UI', handler: 'Client event handler', route: 'Backend route', service: 'Service or engine', storage: 'Storage', tests: 'Tests' };
+const STAGE_IDS = ['ui', 'handler', 'route', 'service', 'storage', 'tests'];
+
+/** Which layer a path most likely belongs to. This is a name-based hint for ordering reads, not proof of what the file does. */
+export function stageOf(path) {
+  const p = String(path || '');
+  if (!p) return null;
+  if (TEST_PATH.test(p) || TEST_FILE.test(p)) return 'tests';
+  if (/\.(?:html|jsx|tsx|vue|svelte)$/i.test(p) || /(?:^|\/)(?:components?|pages?|views?|screens?|templates?)\//i.test(p)) return 'ui';
+  if (/(?:^|\/)(?:storage|db|database|store|models?|persist|b2|backup|data)\b/i.test(p)) return 'storage';
+  if (/(?:^|\/)(?:server|app|main|index|routes?|api|controllers?|handlers?)\.[cm]?[jt]s$/i.test(p) || /(?:^|\/)(?:routes?|api|controllers?)\//i.test(p)) return 'route';
+  if (/(?:^|\/)(?:services?|lib|core|engine|modules?|plugins|workers?|utils?)\//i.test(p)) return 'service';
+  if (/(?:^|\/)[\w.-]*(?:service|engine|client|agent|worker|util|helper)s?\.[cm]?[jt]s$/i.test(p)) return 'service';
+  if (/\.[cm]?[jt]sx?$/i.test(p)) return 'handler';
+  return null;
+}
+
+/** Search phrases from a bug report: quoted visible text first, then dotted/camel/snake identifiers. Up to `max`. */
+export function buildTraceQueries(report, { max = 3 } = {}) {
+  const text = String(report || '');
+  const out = [];
+  const push = value => {
+    const q = String(value || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (q.length >= 2 && !out.includes(q)) out.push(q);
+  };
+  for (const m of text.matchAll(/["'“”‘’`]([^"'“”‘’`\n]{2,80})["'“”‘’`]/g)) push(m[1]);
+  const err = text.match(/\b(?:error|exception|failed|undefined|cannot|not found)[^.\n]{0,80}/i);
+  if (err) push(err[0]);
+  for (const m of text.matchAll(/\b[a-z][A-Za-z0-9]*(?:[._][a-zA-Z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z]+_[a-z_]+\b/g)) push(m[0]);
+  if (!out.length) {
+    const words = text.toLowerCase().match(/[a-z][a-z0-9-]{3,}/g) || [];
+    for (const w of [...new Set(words)].slice(0, 2)) push(w);
+  }
+  return out.slice(0, max);
+}
+
+/** Group code-search matches by layer. Every stage is returned, and a layer with no match is reported as missing. */
+export function traceStages(matches, { maxPerStage = 6 } = {}) {
+  const map = new Map(STAGE_IDS.map(id => [id, new Map()]));
+  for (const m of Array.isArray(matches) ? matches : []) {
+    const id = stageOf(m?.path);
+    const slot = id && map.get(id);
+    if (!slot || slot.size >= 50) continue;
+    const prev = slot.get(m.path) || [];
+    slot.set(m.path, [...new Set([...prev, ...(Array.isArray(m.fragments) ? m.fragments : [])])].slice(0, 4));
+  }
+  const stages = STAGE_IDS.map(id => {
+    const files = [...map.get(id)].slice(0, maxPerStage).map(([path, fragments]) => ({ path, fragments }));
+    return { id, label: STAGE_LABELS[id], found: files.length > 0, files };
+  });
+  return { stages, missing: stages.filter(s => !s.found).map(s => s.label) };
+}
+
 const BRANCH = '^(?![-/])(?!.*(?:\\.\\.|//))[A-Za-z0-9._/-]{1,100}(?<![/.])$';
 const MAX_CHANGE_CHARS = 40000;
 const MAX_REWRITE_BYTES = 12000;
@@ -223,27 +357,39 @@ export const actions = [
     }
   },
   {
-    id: 'find_files', title: 'Find files', risk: 'read', description: 'Find files anywhere in a repository by part of their path or name. Leave "query" empty to see the whole file tree.',
-    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, query: text(200, 'Part of a file path or name'), ref: text(200, 'Branch, tag or commit; default branch if empty') } },
-    output: { type: 'object', properties: { total: { type: 'integer' }, incomplete: { type: 'boolean' }, paths: { type: 'array', items: { type: 'string' } } } },
+    id: 'find_files', title: 'Find files', risk: 'read', description: 'Find files anywhere in a repository by part of their path or name. Leave "query" empty to see the whole file tree. "truncated" says that more matches exist than were returned.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, query: text(200, 'Part of a file path or name'), ref: text(200, 'Branch, tag or commit; default branch if empty'), limit: limitProp(1000, 300) } },
+    output: { type: 'object', properties: { total: { type: 'integer' }, returned: { type: 'integer' }, truncated: { type: 'boolean' }, incomplete: { type: 'boolean' }, paths: { type: 'array', items: { type: 'string' } }, note: { type: 'string' } } },
     async execute(ctx, input) {
       const what = 'browse these files';
       const ref = input.ref || (await gh(ctx, repoPath(input), { what })).default_branch;
       const data = await gh(ctx, `${repoPath(input)}/git/trees/${encodeURIComponent(ref)}`, { query: { recursive: 1 }, what });
       const q = String(input.query || '').toLowerCase();
       const found = (data.tree || []).filter(e => e.type === 'blob' && e.path.toLowerCase().includes(q)).map(e => e.path);
-      return { total: found.length, incomplete: !!data.truncated || found.length > 300, paths: found.slice(0, 300) };
+      const limit = input.limit || 300;
+      const paths = found.slice(0, limit);
+      const truncated = found.length > paths.length || !!data.truncated;
+      return {
+        total: found.length, returned: paths.length, truncated, incomplete: truncated, paths,
+        note: truncated ? `Viora returned ${paths.length} of ${found.length} matches${data.truncated ? ', and GitHub shortened the file tree itself' : ''}. Add more of the path to narrow the search.` : ''
+      };
     }
   },
   {
-    id: 'search_code', title: 'Search code', risk: 'read', description: 'Search the text of one repository\'s default branch for a word, name or phrase, to find which files to read.',
+    id: 'search_code', title: 'Search code', risk: 'read', description: 'Search the text of one repository\'s default branch for a word, name or phrase, to find which files to read. "truncated" says that more results exist than were returned.',
     input: { type: 'object', additionalProperties: false, required: [...repoRequired, 'query'], properties: { ...repoProps, query: { type: 'string', minLength: 2, maxLength: 200 } } },
-    output: { type: 'object', properties: { total: { type: 'integer' }, results: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, matches: { type: 'array', items: { type: 'string' } } } } } } },
+    output: { type: 'object', properties: { total: { type: 'integer' }, returned: { type: 'integer' }, truncated: { type: 'boolean' }, results: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, matches: { type: 'array', items: { type: 'string' } } } } }, note: { type: 'string' } } },
     async execute(ctx, input) {
       // Sent as one quoted phrase, so the text cannot add search qualifiers that reach outside this repository.
       const q = `"${input.query.replace(/["\\]/g, ' ')}" repo:${input.owner}/${input.repo}`;
       const data = await gh(ctx, '/search/code', { query: { q, per_page: 15 }, accept: 'application/vnd.github.text-match+json', what: 'search this code' });
-      return { total: data.total_count ?? 0, results: (data.items || []).map(i => ({ path: i.path, matches: (i.text_matches || []).slice(0, 2).map(m => clip(m.fragment, 300)) })) };
+      const results = (data.items || []).map(i => ({ path: i.path, matches: (i.text_matches || []).slice(0, 2).map(m => clip(m.fragment, 300)) }));
+      const total = data.total_count ?? results.length;
+      const truncated = total > results.length || data.incomplete_results === true;
+      return {
+        total, returned: results.length, truncated, results,
+        note: truncated ? `Viora returned ${results.length} of ${total} matches. Search more specific words, or use find_files.` : ''
+      };
     }
   },
   {
@@ -430,21 +576,189 @@ export const actions = [
       const pr = await gh(ctx, `${repoPath(input)}/pulls`, { method: 'POST', body: { title: input.title, head: input.head, base: input.base, body: input.body, draft: input.draft }, what: 'open pull requests here' });
       return { number: pr.number, title: pr.title, url: pr.html_url, draft: !!pr.draft };
     }
+  },
+  {
+    id: 'repository_overview', title: 'Map a repository', risk: 'read',
+    description: 'Summarize a repository: file and folder counts, main languages, busiest folders, build/manifest files and test files. Skips node_modules, build output and binary files. Use this before planning a change.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, ref: text(200, 'Branch, tag or commit; default branch if empty') } },
+    output: {
+      type: 'object', properties: {
+        ref: { type: 'string' }, files: { type: 'integer' }, folder_count: { type: 'integer' }, scanned: { type: 'integer' },
+        ignored: { type: 'integer' }, binary: { type: 'integer' }, test_files: { type: 'integer' }, truncated: { type: 'boolean' },
+        languages: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, files: { type: 'integer' }, share: { type: 'number' } } } },
+        directories: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, files: { type: 'integer' } } } },
+        manifests: { type: 'array', items: { type: 'string' } }, note: { type: 'string' }
+      }
+    },
+    async execute(ctx, input) {
+      const meta = await gh(ctx, repoPath(input), { what: 'view this repository' });
+      const ref = input.ref || meta.default_branch;
+      const data = await gh(ctx, `${repoPath(input)}/git/trees/${encodeURIComponent(ref)}`, { query: { recursive: 1 }, what: 'map these files' });
+      const summary = summarizeTree(data?.tree);
+      const truncated = !!data?.truncated || summary.truncated;
+      return {
+        ref, ...summary, truncated,
+        note: `Counts come from the file tree only; no file contents were read.${truncated ? ' GitHub shortened very large trees, so these counts are a minimum.' : ''} Folder names such as node_modules, dist, build and vendor were skipped.`
+      };
+    }
+  },
+  {
+    id: 'read_files', title: 'Read several files', risk: 'read',
+    description: 'Read up to 5 text files in one call, each capped by "max_chars" (default 3000). Use it to see a feature end to end. A missing or unreadable file is listed in "errors" and the other files are still returned.',
+    input: {
+      type: 'object', additionalProperties: false, required: [...repoRequired, 'paths'], properties: {
+        ...repoProps, ref: text(200, 'Branch, tag or commit; default branch if empty'),
+        paths: { type: 'array', maxItems: 5, items: { type: 'string', minLength: 1, maxLength: 300 } },
+        max_chars: { type: 'integer', minimum: 200, maximum: 8000, default: 3000 }
+      }
+    },
+    output: {
+      type: 'object', properties: {
+        ref: { type: 'string' },
+        files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, total_lines: { type: 'integer' }, content: { type: 'string' }, truncated: { type: 'boolean' }, url: { type: 'string' } } } },
+        errors: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, code: { type: 'string' }, message: { type: 'string' } } } },
+        note: { type: 'string' }
+      }
+    },
+    async execute(ctx, input) {
+      const paths = [...new Set((Array.isArray(input.paths) ? input.paths : []).map(p => String(p || '').trim()).filter(Boolean))];
+      if (!paths.length) throw bad('Give at least one file path.');
+      if (paths.length > 5) throw bad('Read at most 5 files in one call.');
+      const max = input.max_chars || 3000;
+      const files = [], errors = [];
+      for (const path of paths) {
+        try {
+          const data = await gh(ctx, `${repoPath(input)}/contents/${cleanPath(path)}`, { query: { ref: input.ref }, what: 'read these files' });
+          if (Array.isArray(data)) throw new PluginError('is_directory', `${path} is a folder. Use find_files or list_files.`, 400);
+          if ((data.size || 0) > 1024 * 1024) throw new PluginError('file_too_large', `${path} is larger than 1 MB, so Viora will not read it.`, 413);
+          if (data.type !== 'file' || data.encoding !== 'base64') throw new PluginError('unsupported_file', `${path} is not a regular text file.`, 400);
+          const raw = Buffer.from(String(data.content || ''), 'base64');
+          if (raw.includes(0)) throw new PluginError('binary_file', `${path} looks like a binary file.`, 415);
+          const body = raw.toString('utf8');
+          files.push({ path: data.path || path, total_lines: body.split('\n').length, content: body.slice(0, max), truncated: body.length > max, url: data.html_url || '' });
+        } catch (error) {
+          if (!(error instanceof PluginError)) throw error;
+          errors.push({ path, code: error.code, message: error.message });
+        }
+      }
+      return {
+        ref: input.ref || '', files, errors,
+        note: errors.length ? `${errors.length} of ${paths.length} files could not be read; "errors" says why. Do not describe a file you did not receive.` : ''
+      };
+    }
+  },
+  {
+    id: 'diff_analysis', title: 'Analyze a diff or pull request', risk: 'read',
+    description: 'Compare a branch with its base (or read a pull request) and return real totals, per-status counts, the riskiest paths (auth, secrets, data, dependencies, billing, deployment) and shortened patches. Use it before you say a change is safe.',
+    input: { type: 'object', additionalProperties: false, required: repoRequired, properties: { ...repoProps, number: { type: 'integer', minimum: 1, description: 'Pull request number (instead of base/head)' }, base: text(200, 'Branch or commit to compare from'), head: text(200, 'Branch or commit to compare to'), max_files: limitProp(100, 40) } },
+    output: {
+      type: 'object', properties: {
+        kind: { type: 'string' }, title: { type: 'string' }, state: { type: 'string' }, merged: { type: 'boolean' }, draft: { type: 'boolean' },
+        base: { type: 'string' }, head: { type: 'string' }, ahead_by: { type: 'integer' }, behind_by: { type: 'integer' }, total_commits: { type: 'integer' },
+        additions: { type: 'integer' }, deletions: { type: 'integer' }, changed_files: { type: 'integer' }, binary_files: { type: 'integer' },
+        by_status: { type: 'object' }, risky: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, changes: { type: 'integer' }, reasons: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, why: { type: 'string' } } } } } } },
+        truncated: { type: 'boolean' },
+        files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, previous_path: { type: 'string' }, status: { type: 'string' }, additions: { type: 'integer' }, deletions: { type: 'integer' }, patch: { type: 'string' } } } },
+        url: { type: 'string' }, note: { type: 'string' }
+      }
+    },
+    async execute(ctx, input) {
+      const base = repoPath(input);
+      if (input.number) {
+        const what = 'read this pull request';
+        const pr = await gh(ctx, `${base}/pulls/${input.number}`, { what });
+        const files = [];
+        for (let page = 1; page <= 2; page++) {
+          const batch = await gh(ctx, `${base}/pulls/${input.number}/files`, { query: { per_page: 100, page }, what: 'read the changed files' });
+          if (!Array.isArray(batch) || !batch.length) break;
+          files.push(...batch);
+          if (batch.length < 100) break;
+        }
+        const summary = diffSummary(files, { maxFiles: input.max_files });
+        return {
+          kind: 'pull_request', title: clip(pr.title, 200), state: pr.state || '', merged: !!pr.merged, draft: !!pr.draft,
+          base: pr.base?.ref || '', head: pr.head?.label || pr.head?.ref || '', ahead_by: 0, behind_by: 0, total_commits: pr.commits ?? 0,
+          ...summary, additions: Number.isFinite(pr.additions) ? pr.additions : summary.additions, deletions: Number.isFinite(pr.deletions) ? pr.deletions : summary.deletions,
+          url: pr.html_url || '',
+          note: `Read from GitHub's pull request file list.${summary.truncated ? ' Only the first files are listed; the totals above still cover every changed file GitHub reported.' : ''}`
+        };
+      }
+      if (!input.base || !input.head) throw bad('Give a pull request number, or both "base" and "head".');
+      const enc = value => String(value).split('/').map(encodeURIComponent).join('/');
+      const data = await gh(ctx, `${base}/compare/${enc(input.base)}...${enc(input.head)}`, { what: 'compare these branches' });
+      const summary = diffSummary(data?.files, { maxFiles: input.max_files });
+      return {
+        kind: 'compare', title: '', state: data?.status || '', merged: false, draft: false,
+        base: input.base, head: input.head, ahead_by: data?.ahead_by ?? 0, behind_by: data?.behind_by ?? 0, total_commits: data?.total_commits ?? 0,
+        ...summary, url: data?.html_url || '',
+        note: `Compared ${input.base} with ${input.head}.${summary.truncated ? ' Only the first files are listed; the totals still cover every changed file GitHub reported.' : ''} A shortened patch is not the whole change.`
+      };
+    }
+  },
+  {
+    id: 'trace_project', title: 'Trace a bug through the project', risk: 'read',
+    description: 'From a bug report or a visible label, find the files at each layer (UI, client handler, backend route, service, storage, tests) so the whole feature can be read before a fix. It reports which layers it could not find instead of guessing.',
+    input: {
+      type: 'object', additionalProperties: false, required: [...repoRequired, 'report'], properties: {
+        ...repoProps, report: { type: 'string', minLength: 3, maxLength: 2000, description: 'The bug, symptom or visible text to trace' },
+        queries: { type: 'array', maxItems: 3, items: { type: 'string', minLength: 2, maxLength: 200 }, description: 'Optional search phrases; Viora picks them from the report when empty' },
+        ref: text(200, 'Branch, tag or commit; default branch if empty')
+      }
+    },
+    output: {
+      type: 'object', properties: {
+        ref: { type: 'string' },
+        queries_used: { type: 'array', items: { type: 'string' } },
+        searches: { type: 'array', items: { type: 'object', properties: { query: { type: 'string' }, total: { type: 'integer' }, returned: { type: 'integer' }, error: { type: 'string' } } } },
+        stages: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, label: { type: 'string' }, found: { type: 'boolean' }, files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, fragments: { type: 'array', items: { type: 'string' } } } } } } } },
+        missing: { type: 'array', items: { type: 'string' } },
+        files_considered: { type: 'integer' }, truncated: { type: 'boolean' }, note: { type: 'string' }
+      }
+    },
+    async execute(ctx, input) {
+      const queries = (Array.isArray(input.queries) && input.queries.length ? input.queries.map(String) : buildTraceQueries(input.report))
+        .map(q => q.replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 3);
+      if (!queries.length) throw bad('Give the bug report, or one or two words to search for.');
+      const searches = [], matches = [];
+      for (const query of queries) {
+        try {
+          const data = await gh(ctx, '/search/code', { query: { q: `"${query.replace(/["\\]/g, ' ')}" repo:${input.owner}/${input.repo}`, per_page: 10 }, accept: 'application/vnd.github.text-match+json', what: 'search this code' });
+          const items = Array.isArray(data?.items) ? data.items : [];
+          searches.push({ query, total: data?.total_count ?? items.length, returned: items.length, error: '' });
+          for (const item of items) matches.push({ path: item.path, fragments: (item.text_matches || []).slice(0, 2).map(m => clip(m.fragment, 200)) });
+        } catch (error) {
+          if (!(error instanceof PluginError)) throw error;
+          searches.push({ query, total: 0, returned: 0, error: error.message });
+        }
+      }
+      const traced = traceStages(matches);
+      const failed = searches.filter(s => s.error).length;
+      const truncated = searches.some(s => s.total > s.returned);
+      const note = failed === searches.length
+        ? 'Every code search failed, so no layer was traced. This is a search failure, not proof that the feature is missing.'
+        : !matches.length
+          ? 'The searches ran and found no matching file. Try a visible label or an exact error message from the report.'
+          : `Layer names come from file paths and are hints, not proof. Read the files before changing anything.${truncated ? ' Some searches matched more files than were returned.' : ''}${failed ? ` ${failed} of ${searches.length} searches failed.` : ''}`;
+      return { ref: input.ref || '', queries_used: queries, searches, stages: traced.stages, missing: traced.missing, files_considered: new Set(matches.map(m => m.path)).size, truncated, note };
+    }
   }
 ];
 
 /** How to do good work with these actions. Added to the chat prompt only when GitHub is in play. */
 const GUIDE = `How to work with GitHub well:
 - Know the repository first. If the person gave no owner, call list_repositories and use the matching full name. Never guess an owner, path or branch.
-- Locate before reading: search_code for a name or visible text, find_files for a file name. If search finds nothing, try find_files; search covers only the default branch.
-- Read before editing. Read every part of a file you will change (follow next_start_line, or use start_line/end_line). To continue work on a branch, pass it as "ref".
+- For a repository you have not read yet, call repository_overview: it gives the file counts, main languages, busy folders, manifests and test files without reading file contents. Do not list every folder by hand.
+- When the person reports a bug or names a visible label, call trace_project first. It searches the code and groups matches into UI, client handler, backend route, service, storage and tests. Read the files it returns, and say which layers it could not find.
+- Locate before reading: search_code for a name or visible text, find_files for a file name. If search finds nothing, try find_files; search covers only the default branch. Check "truncated" before saying there are no other matches.
+- Read before editing. Read every part of a file you will change (follow next_start_line, or use start_line/end_line). To see a feature end to end, read_files reads up to 5 files at once. To continue work on a branch, pass it as "ref".
 - Edit with small "edits": copy "find" exactly from what you read, including indentation, with just enough lines to occur once. Use "content" only for new or small files. Never replace code with "..." or "rest unchanged".
 - Make the smallest change that does what was asked, in the style of the surrounding code. Check other places that use what you changed.
 - One commit_files call per change, with all its files. Branch names like fix/login-button or feat/dark-mode. The message says what changed in one line.
 - Always give "pr_title" and "pr_body" for a new branch. The body says what changed, why, and how to check it. For follow-up changes, commit to the same branch so the pull request updates.
+- Before you say a change is safe or ready, call diff_analysis on the branch or pull request. Report its real totals and the risky paths it lists. Say plainly that a shortened patch, a binary file or an unread file was not reviewed.
 - You cannot run code or tests, and cannot merge. Say the change is untested and that the person reviews and merges it.
 - If an edit does not match, read the file again and retry with the exact text.
-- To review a pull request, use summarize_pull_request, then point out real problems with the file name; say if a diff was shortened.`;
+- To review a pull request, use summarize_pull_request or diff_analysis, then point out real problems with the file name; say if a diff was shortened.`;
 
 /** Models often write "owner/repo" in one field; accept it, then validation applies as usual. */
 export function prepareInput(input) {
