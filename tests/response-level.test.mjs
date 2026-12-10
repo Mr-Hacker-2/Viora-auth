@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   LEVELS, LEVEL_LIMITS, LEVEL_GUIDES, MAX_ANSWER_TOKENS, THINK_FLOOR_TOKENS, MULTIMODAL_TOKENS,
-  normalizeLevel, planResponseLevel, levelReport
+  normalizeLevel, planResponseLevel, levelReport, effectiveTokens
 } from '../response-level.js';
 
 const server = await readFile(new URL('../server.js', import.meta.url), 'utf8');
@@ -99,13 +99,35 @@ test('the report names only what really happened', () => {
   assert.equal(hz.maxTokens, 0);
 });
 
-test('server.js applies the level: guide, budget, review and a real event', () => {
-  assert.match(server, /import \{ planResponseLevel, levelReport \} from '\.\/response-level\.js';/);
+test('no level can ask for more than the code allowed before Think Mode', () => {
+  assert.equal(MAX_ANSWER_TOKENS, THINK_FLOOR_TOKENS);
+  for (const level of LEVELS) assert.ok(planResponseLevel({ level, assistant: 'search', think: true }).maxTokens <= MAX_ANSWER_TOKENS, level + ' stays inside the old ceiling');
+  assert.equal(planResponseLevel({ level: 'ultra', assistant: 'search' }).maxTokens, THINK_FLOOR_TOKENS);
+});
+
+test('the budget sent to the provider is the level cap or a smaller client value, never a bigger one', () => {
+  const ultra = planResponseLevel({ level: 'ultra', assistant: 'flash' });
+  assert.equal(effectiveTokens(ultra, undefined), ultra.maxTokens);
+  assert.equal(effectiveTokens(ultra, 100), 100);
+  assert.equal(effectiveTokens(ultra, 99999), ultra.maxTokens);
+  assert.equal(effectiveTokens(ultra, 0), 16, 'a zero or negative client value is clamped up to the minimum');
+  assert.equal(effectiveTokens(ultra, 12.5), ultra.maxTokens, 'a non-integer client value is ignored');
+  assert.equal(effectiveTokens(planResponseLevel({ level: 'low', assistant: 'humanize' }), 50), 50, 'a plan that is not applied still clamps');
+});
+
+test('the report shows the budget that was sent, not the level cap', () => {
+  const plan = planResponseLevel({ level: 'ultra', assistant: 'flash' });
+  assert.equal(levelReport(plan, { maxTokens: 100 }).maxTokens, 100);
+  assert.equal(levelReport(plan).maxTokens, plan.maxTokens);
+  assert.equal(levelReport(plan, { maxTokens: null }).maxTokens, plan.maxTokens);
+});
+
+test('server.js applies the level: one guide, the real budget, the review rules and a real event', () => {
+  assert.match(server, /import \{ planResponseLevel, levelReport, effectiveTokens \} from '\.\/response-level\.js';/);
   assert.match(server, /const levelPlan = planResponseLevel\(\{ level: b\.responseLevel/);
-  assert.match(server, /if \(levelPlan\.guide\) sys \+= '\\n\\n' \+ levelPlan\.guide;/);
-  assert.match(server, /max_tokens: Number\.isInteger\(b\.max_tokens\) \? Math\.max\(16, Math\.min\(levelPlan\.maxTokens, b\.max_tokens\)\) : levelPlan\.maxTokens/);
-  assert.match(server, /thinkPlan\.applied \|\| levelPlan\.review/);
-  assert.match(server, /viora_level: levelReport\(levelPlan/);
-  assert.match(server, /45000 : Math\.max\(thinkBoost \? THINK_LIMITS\.providerHeaderMs : 12000, levelPlan\.headerMs\)/, 'the careful levels get a longer wait for the provider');
-  assert.match(server, /b\.assistant === 'flash' && !thinkPlan\.applied && !levelPlan\.review && !sources\.length/, 'Max and Ultra review a Flash answer too');
+  assert.match(server, /const levelTokens = effectiveTokens\(levelPlan, b\.max_tokens\);/);
+  assert.match(server, /max_tokens: levelTokens,/);
+  assert.match(server, /if \(levelPlan\.guide && !clientLevelRule\) sys \+= '\\n\\n' \+ levelPlan\.guide;/, 'the server guide is not added twice');
+  assert.match(server, /b\.continuation !== true && !shouldResearch && \(b\.intelligence\?\.review === true \|\| thinkPlan\.applied \|\| levelPlan\.review\)/, 'a continuation is never reviewed');
+  assert.match(server, /viora_level: levelReport\(levelPlan, \{ review: verifyAnswer, maxTokens: levelTokens \}\)/, 'the event reports the budget that was sent');
 });

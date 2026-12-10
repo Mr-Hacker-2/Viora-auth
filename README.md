@@ -314,8 +314,14 @@ honours it instead of ignoring it:
 | --- | --- | --- | --- |
 | Low | 1200 / 1600 tokens | 12 s | off |
 | Balanced (default) | 2048 / 3072 tokens | 12 s | off |
-| Max | 3072 / 4096 tokens | 20 s | on |
-| Ultra | 4096 / 6144 tokens | 25 s | on |
+| Max | 2560 / 3584 tokens | 20 s | on |
+| Ultra | 3072 / 4096 tokens | 25 s | on |
+
+No level asks for more than 4096 tokens, which is the ceiling the code already allowed with Think Mode, so a level
+switch cannot raise the output cost of one request above what a person could already get. Max and Ultra add one review
+call; a continuation request is never reviewed. An explicit smaller `max_tokens` from the client lowers the budget and
+the `viora_level` event reports the budget that was actually sent. If the browser already sent its own `Smart Response
+level:` rule, the server does not add a second copy of the guide; the budget and review rules still apply.
 
 - The level adds one short server-side guide to the system prompt, so it still applies if the browser sends no rule of
   its own. Every guide says a simple question stays short.

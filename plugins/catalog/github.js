@@ -655,7 +655,7 @@ export const actions = [
       type: 'object', properties: {
         kind: { type: 'string' }, title: { type: 'string' }, state: { type: 'string' }, merged: { type: 'boolean' }, draft: { type: 'boolean' },
         base: { type: 'string' }, head: { type: 'string' }, ahead_by: { type: 'integer' }, behind_by: { type: 'integer' }, total_commits: { type: 'integer' },
-        additions: { type: 'integer' }, deletions: { type: 'integer' }, changed_files: { type: 'integer' }, binary_files: { type: 'integer' },
+        additions: { type: 'integer' }, deletions: { type: 'integer' }, changed_files: { type: 'integer' }, files_fetched: { type: 'integer' }, binary_files: { type: 'integer' },
         by_status: { type: 'object' }, risky: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, changes: { type: 'integer' }, reasons: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, why: { type: 'string' } } } } } } },
         truncated: { type: 'boolean' },
         files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, previous_path: { type: 'string' }, status: { type: 'string' }, additions: { type: 'integer' }, deletions: { type: 'integer' }, patch: { type: 'string' } } } },
@@ -675,12 +675,19 @@ export const actions = [
           if (batch.length < 100) break;
         }
         const summary = diffSummary(files, { maxFiles: input.max_files });
+        /* This endpoint is read in pages. `changed_files` is GitHub's real total; `files_fetched` is what was read, so the
+           model can say "60 of 240 files read" instead of treating the slice as the whole change. */
+        const total = Number.isFinite(pr.changed_files) ? pr.changed_files : summary.changed_files;
+        const allRead = files.length >= total;
         return {
           kind: 'pull_request', title: clip(pr.title, 200), state: pr.state || '', merged: !!pr.merged, draft: !!pr.draft,
           base: pr.base?.ref || '', head: pr.head?.label || pr.head?.ref || '', ahead_by: 0, behind_by: 0, total_commits: pr.commits ?? 0,
-          ...summary, additions: Number.isFinite(pr.additions) ? pr.additions : summary.additions, deletions: Number.isFinite(pr.deletions) ? pr.deletions : summary.deletions,
+          ...summary, changed_files: total, files_fetched: files.length,
+          additions: Number.isFinite(pr.additions) ? pr.additions : summary.additions, deletions: Number.isFinite(pr.deletions) ? pr.deletions : summary.deletions,
           url: pr.html_url || '',
-          note: `Read from GitHub's pull request file list.${summary.truncated ? ' Only the first files are listed; the totals above still cover every changed file GitHub reported.' : ''}`
+          note: 'Read from GitHub\'s pull request file list.'
+            + (allRead ? '' : ` The file list covers ${files.length} of ${total} changed files; the risk scan and status counts use those ${files.length} files only.`)
+            + (allRead && summary.truncated ? ' Only the first files are listed; the risk scan uses every file that was read.' : '')
         };
       }
       if (!input.base || !input.head) throw bad('Give a pull request number, or both "base" and "head".');
@@ -690,8 +697,8 @@ export const actions = [
       return {
         kind: 'compare', title: '', state: data?.status || '', merged: false, draft: false,
         base: input.base, head: input.head, ahead_by: data?.ahead_by ?? 0, behind_by: data?.behind_by ?? 0, total_commits: data?.total_commits ?? 0,
-        ...summary, url: data?.html_url || '',
-        note: `Compared ${input.base} with ${input.head}.${summary.truncated ? ' Only the first files are listed; the totals still cover every changed file GitHub reported.' : ''} A shortened patch is not the whole change.`
+        ...summary, files_fetched: Array.isArray(data?.files) ? data.files.length : 0, url: data?.html_url || '',
+        note: `Compared ${input.base} with ${input.head}.${summary.truncated ? ' Only the first files are listed; the risk scan uses every file that was read.' : ''}${Array.isArray(data?.files) && data.files.length >= 300 ? ' GitHub caps this comparison at 300 files, so a bigger change is not fully covered.' : ''} A shortened patch is not the whole change.`
       };
     }
   },

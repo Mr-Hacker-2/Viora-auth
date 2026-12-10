@@ -91,7 +91,7 @@ test('each level sends its own budget, guide and review decision to the provider
     }
     seen.push({ level, tokens: main.max_tokens, temperature: main.temperature });
   }
-  assert.deepEqual(seen.map(x => x.tokens), [1200, 2048, 3072, 4096], 'the four levels really differ');
+  assert.deepEqual(seen.map(x => x.tokens), [1200, 2048, 2560, 3072], 'the four levels really differ');
   assert.equal(new Set(seen.map(x => x.temperature)).size, 1, 'the level does not change the temperature');
 });
 
@@ -124,14 +124,48 @@ test('the Humanizer is not limited by a level, and says so', { timeout: 60000 },
   assert.match(result.level.note, /Writing Studio/);
 });
 
-test('an explicit smaller max_tokens from the client can only lower the level budget', { timeout: 60000 }, async t => {
+test('an explicit smaller max_tokens from the client lowers the level budget and the report says so', { timeout: 60000 }, async t => {
   const provider = await startMockProvider();
   const { base, child } = await startServer(provider.port);
   t.after(() => { child.kill(); provider.close(); });
   let mark = provider.calls.length;
-  await chat(base, 'a@example.test', { assistant: 'flash', responseLevel: 'ultra', max_tokens: 100, messages: question });
-  assert.equal(streams(provider.calls.slice(mark))[0].max_tokens, 100, 'a smaller client value is kept');
+  const smaller = await chat(base, 'a@example.test', { assistant: 'flash', responseLevel: 'ultra', max_tokens: 100, messages: question });
+  const sent = streams(provider.calls.slice(mark))[0].max_tokens;
+  assert.equal(sent, 100, 'a smaller client value is kept');
+  assert.equal(smaller.level.maxTokens, sent, 'the report shows the budget that was sent, not the level cap');
   mark = provider.calls.length;
   await chat(base, 'b@example.test', { assistant: 'flash', responseLevel: 'low', max_tokens: 99999, messages: question });
   assert.equal(streams(provider.calls.slice(mark))[0].max_tokens, 1200, 'a larger client value cannot raise the level cap');
+});
+
+test('a continuation is never reviewed, even at Ultra', { timeout: 60000 }, async t => {
+  const provider = await startMockProvider();
+  const { base, child } = await startServer(provider.port);
+  t.after(() => { child.kill(); provider.close(); });
+  const result = await chat(base, 'cont@example.test', {
+    continuation: true, assistant: 'flash', responseLevel: 'ultra',
+    messages: [...question, { role: 'assistant', content: 'The answer was cut' }, { role: 'user', content: 'Continue exactly from the last word.' }]
+  });
+  assert.equal(result.status, 200);
+  /* The short classifier call (max_tokens 140) is the intent reader, not the review. The review call uses 120. */
+  assert.equal(provider.calls.filter(c => !c.stream && c.max_tokens === 120).length, 0, 'a half-written answer is not rewritten by the review pass');
+  assert.equal(result.events.some(e => e.viora_quality || e.viora_retry), false, 'the page is not told an answer was reviewed or repaired');
+  assert.equal(result.level.review, false);
+  assert.equal(result.level.maxTokens, 3072, 'Ultra still keeps its own budget for Flash');
+});
+
+test('the client level rule and the server guide are not both sent', { timeout: 60000 }, async t => {
+  const provider = await startMockProvider();
+  const { base, child } = await startServer(provider.port);
+  t.after(() => { child.kill(); provider.close(); });
+  let mark = provider.calls.length;
+  await chat(base, 'rule@example.test', { assistant: 'flash', responseLevel: 'max', context: { instructions: 'Smart Response level: Max. Be careful.' }, messages: question });
+  const withRule = streams(provider.calls.slice(mark))[0];
+  assert.match(withRule.system, /Smart Response level: Max\./, 'the client rule reaches the model');
+  assert.doesNotMatch(withRule.system, /RESPONSE LEVEL — MAX \(server\)/, 'the server guide is not repeated');
+  assert.equal(withRule.max_tokens, 2560, 'the level budget still applies');
+  mark = provider.calls.length;
+  await chat(base, 'norule@example.test', { assistant: 'flash', responseLevel: 'max', messages: question });
+  const without = streams(provider.calls.slice(mark))[0];
+  assert.match(without.system, /RESPONSE LEVEL — MAX \(server\)/, 'without a client rule, the server supplies one');
 });

@@ -23,12 +23,13 @@ export const LEVELS = Object.freeze(['low', 'balanced', 'max', 'ultra']);
 export const LEVEL_LIMITS = Object.freeze({
   low: { maxTokens: 1600, flash: 1200, headerMs: 12000, review: false },
   balanced: { maxTokens: 3072, flash: 2048, headerMs: 12000, review: false },
-  max: { maxTokens: 4096, flash: 3072, headerMs: 20000, review: true },
-  ultra: { maxTokens: 6144, flash: 4096, headerMs: 25000, review: true }
+  max: { maxTokens: 3584, flash: 2560, headerMs: 20000, review: true },
+  ultra: { maxTokens: 4096, flash: 3072, headerMs: 25000, review: true }
 });
 
-/* The highest budget any level may ask for, and the ceiling the provider request is clamped to. */
-export const MAX_ANSWER_TOKENS = 8192;
+/* The highest budget any level may ask for. It is the ceiling the code already allowed with Think Mode (4096), so a
+   level switch can never raise the output cost of one request beyond what a person could already get. */
+export const MAX_ANSWER_TOKENS = 4096;
 /* Think Mode already pays for a longer answer; a level never makes that smaller. */
 export const THINK_FLOOR_TOKENS = 4096;
 /* Image, audio and video requests keep the fixed budget the multimodal lanes already use. */
@@ -110,13 +111,21 @@ export function planResponseLevel({ level, assistant, think = false, multimodal 
   return plan;
 }
 
-/** The level this request really used, with the same honesty rules as thinkReport.js. */
-export function levelReport(plan, { review = false } = {}) {
+/** The budget actually sent to the provider: the level cap, lowered by a client value, never raised by it. */
+export function effectiveTokens(plan, requested) {
+  const cap = Number.isInteger(plan?.maxTokens) ? plan.maxTokens : 0;
+  return Number.isInteger(requested) ? Math.max(16, Math.min(cap, requested)) : cap;
+}
+
+/** The level this request really used, with the same honesty rules as thinkReport.js. `maxTokens` must be the value
+    that was sent to the provider, not the level's cap. */
+export function levelReport(plan, { review = false, maxTokens = null } = {}) {
   const applied = plan?.applied === true;
+  const used = Number.isInteger(maxTokens) ? maxTokens : plan?.maxTokens;
   return {
     level: plan?.level || 'balanced',
     applied,
-    maxTokens: applied ? plan.maxTokens : 0,
+    maxTokens: applied ? used : 0,
     review: applied && review === true,
     researchDepth: 'unchanged',
     providerReasoningMode: false,
