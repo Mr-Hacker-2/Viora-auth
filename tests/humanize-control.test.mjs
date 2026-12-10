@@ -85,7 +85,8 @@ test('even sentence lengths are flagged, uneven ones are not', () => {
 test('newer stock framings are caught only when the rewrite adds them', () => {
   assert.deepEqual(newAiTells('We fixed the bug.', 'We fixed the bug, and at its core it was not just a typo, it was a design flaw.').sort(), ['at its core', 'not just']);
   assert.deepEqual(newAiTells('At its core the idea is sound.', 'At its core, the idea is sound.'), [], 'the writer\'s own phrase is not penalised');
-  assert.deepEqual(newAiTells('Contact me.', 'Let\'s dive into the details of this comprehensive, nuanced plan.').sort(), ['comprehensive', 'dive', 'nuanced']);
+  assert.deepEqual(newAiTells('Contact me.', 'A comprehensive, nuanced plan.').sort(), ['nuanced'], 'ordinary words are fine once');
+  assert.deepEqual(newAiTells('Contact me.', 'Let\'s dive in. Then we dive into the plan. This comprehensive guide is comprehensive, and we elevate the result by elevating the tone.').sort(), ['comprehensive', 'dive', 'elevate'], 'a repeated habit counts');
 });
 
 test('a rewrite that leans on one sentence opener is flagged; varied writing is not', () => {
@@ -97,6 +98,9 @@ test('a rewrite that leans on one sentence opener is flagged; varied writing is 
   assert.equal(checkHumanStyle(draft, draft).openers.count, 0, 'the draft\'s own shape is not an error');
   const short = 'The plan is simple. The plan is cheap. The plan is fast.';
   assert.equal(repeatedOpeners(short).count, 0, 'too few sentences to call it a habit');
+  const list = '- The system shall log in.\n- The system shall log out.\n- The system shall save.\n- The system shall load.\n- The system shall stop.\n- The system shall start.';
+  assert.equal(repeatedOpeners(list).count, 0, 'list items are not prose sentences');
+  assert.equal(checkHumanStyle('A short draft.', list).openers.count, 0);
 });
 
 test('paragraphs of the same length are flagged only when the rewrite adds them', () => {
@@ -107,5 +111,6 @@ test('paragraphs of the same length are flagged only when the rewrite adds them'
   assert.equal(paragraphUniformity(varied).uniform, false);
   assert.equal(checkHumanStyle(varied, uniform).uniformParagraphs, true);
   assert.equal(checkHumanStyle(uniform, uniform).uniformParagraphs, false, 'the writer\'s own shape is not an error');
+  assert.equal(checkHumanStyle(uniform, [para(), para(), para(), para()].join('\n\n')).uniformParagraphs, false, 'an already even draft stays the writer\'s choice when a paragraph is added');
   assert.equal(paragraphUniformity('One paragraph only.\nStill the same one.').uniform, false, 'a single block is not compared');
 });

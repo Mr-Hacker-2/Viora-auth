@@ -97,37 +97,41 @@ export function aiTellCounts(text) {
   if (dashes) counts['em dash'] = dashes;
   return counts;
 }
+/* Ordinary words that are fine once. Only a repeated habit counts as machine-written. */
+const SOFT_TELLS = new Set(['comprehensive', 'elevate', 'dive', 'unpack']);
 /* Tells the rewrite introduced: any pattern that appears more often than in the draft. */
 export function newAiTells(draft, output) {
   const before = aiTellCounts(draft), after = aiTellCounts(output), added = [];
   for (const [name, n] of Object.entries(after)) {
-    const allowed = name === 'em dash' ? Math.max(1, before[name] || 0) : (before[name] || 0);
+    const allowed = name === 'em dash' ? Math.max(1, before[name] || 0) : (before[name] || 0) + (SOFT_TELLS.has(name) ? 1 : 0);
     if (n > allowed) added.push(name);
   }
   return added;
 }
 /* Sentences of near-identical length are a strong machine signal. Only judged on 8+ sentences. */
 export function sentenceRhythm(text) {
-  const lengths = String(text || '').split(/(?<=[.!?])\s+/).map(sentence => humanizeWordCount(sentence)).filter(Boolean);
+  const lengths = sentencesOf(text).map(sentence => humanizeWordCount(sentence)).filter(Boolean);
   if (lengths.length < 8) return { sentences: lengths.length, variation: null };
   const mean = lengths.reduce((a, b) => a + b, 0) / lengths.length;
   const sd = Math.sqrt(lengths.reduce((a, b) => a + (b - mean) ** 2, 0) / lengths.length);
   return { sentences: lengths.length, variation: sd / mean };
 }
-const sentencesOf = text => String(text || '').split(/(?<=[.!?])["'”’)]*\s+|\n+/).map(s => s.trim()).filter(s => /\w/.test(s));
+/* prose: leave out list lines, because "- The system shall ..." items are not prose sentences. */
+const sentencesOf = (text, prose = false) => String(text || '').split(/(?<=[.!?])["'”’)]*\s+|\n+/).map(s => s.trim())
+  .filter(s => /\w/.test(s) && !(prose && /^(?:[-*•–]|\d+[.)])\s/.test(s)));
 
 /* Sentences that all open the same way. "I" is left out: it is normal in first-person writing. Needs 6+ sentences, 4+ repeats
-   and half of them, so a natural draft is not penalised. */
+   and half of them, so a natural draft is not penalised. List items are not counted. */
 export function repeatedOpeners(text) {
-  const sentences = sentencesOf(text), counts = new Map();
+  const sentences = sentencesOf(text, true), counts = new Map();
   if (sentences.length < 6) return { sentences: sentences.length, word: '', count: 0 };
   for (const sentence of sentences) {
     const first = ((sentence.match(/[A-Za-z'’]+/g) || [])[0] || '').toLowerCase();
     if (first) counts.set(first, (counts.get(first) || 0) + 1);
   }
   const [word, count] = [...counts].sort((a, b) => b[1] - a[1])[0] || ['', 0];
-  const lean = word && word !== 'i' && count >= 4 && count / sentences.length >= 0.5;
-  return { sentences: sentences.length, word: lean ? word : '', count: lean ? count : 0 };
+  const lean = !!word && word !== 'i' && count >= 4 && count / sentences.length >= 0.5;
+  return lean ? { sentences: sentences.length, word, count } : { sentences: sentences.length, word: '', count: 0 };
 }
 
 /* Paragraphs of near-identical length, the shape of a generated answer. Needs 3+ paragraphs of 20+ words. */
@@ -148,7 +152,8 @@ export function checkHumanStyle(draft, output) {
   const openers = repeatedOpeners(output), sourceOpeners = repeatedOpeners(draft);
   const leanOnOpener = openers.count > 0 && openers.count > sourceOpeners.count;
   const shape = paragraphUniformity(output), sourceShape = paragraphUniformity(draft);
-  const uniformParagraphs = shape.uniform && !(sourceShape.uniform && sourceShape.paragraphs === shape.paragraphs);
+  // Even paragraphs are only a fault when the draft was not already even; a rewrite may add or merge a paragraph.
+  const uniformParagraphs = shape.uniform && !sourceShape.uniform;
   return {
     ok: tells.length === 0 && !flat && !leanOnOpener && !uniformParagraphs,
     tells, flat, variation: rhythm.variation,
