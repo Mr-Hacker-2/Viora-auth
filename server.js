@@ -12,6 +12,7 @@ import { createVoiceService } from './transcribe.js';
 import { createSpeechService, SpeechError } from './speech.js';
 import { systemFor, heuristicIntent, modelIntent, modelResearchDecision, taskGuide, qualityNotes, EDIT_TASKS } from './intelligence.js';
 import { planThink, THINK_GUIDE, THINK_LIMITS, thinkTemperature, thinkReport, createReasoningStripper, stripReasoningFromEvent } from './think.js';
+import { planResponseLevel, levelReport, effectiveTokens } from './response-level.js';
 import { accountFlowDecision } from './auth-flow.js';
 import { createAdminAccess } from './admin-access.js';
 import { clientIp, seenUpdate, cleanLocation, locationPrompt, adminLocation, NO_LOCATION_PROMPT } from './visitor.js';
@@ -1749,7 +1750,7 @@ function humanizeStyleGuidance(style) {
   return `The previous rewrite kept the meaning but did not read like a person wrote it.${found}${flat} Write the whole draft again in a natural human voice with the same facts, names, numbers and structure. Do not use em dashes. The original draft is still included in the user message. Rewrite that draft, not the rejected response.`;
 }
 
-async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig, thinkPlan, requestCtl, clientGone }) {
+async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig, thinkPlan, levelPlan, requestCtl, clientGone }) {
   const write = async chunk => {
     if (res.destroyed || clientGone) return false;
     if (!res.write(chunk)) await new Promise(resolve => res.once('drain', resolve));
@@ -1763,6 +1764,7 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
   const deliver = async (model, text, startedAt) => {
     await write('data: ' + JSON.stringify({ viora_meta: { model, modelHeaderMs: Date.now() - startedAt } }) + '\n\n');
     if (thinkPlan?.requested) await write('data: ' + JSON.stringify({ viora_think: thinkReport(thinkPlan, { model, review: false }) }) + '\n\n');
+    if (levelPlan) await write('data: ' + JSON.stringify({ viora_level: levelReport(levelPlan) }) + '\n\n');
     await write('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n');
     await write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
     await write('data: [DONE]\n\n');
@@ -1899,6 +1901,9 @@ async function chat(req, res, user) {
   /* Think Mode (think.js): decided once per request from this request's own body; nothing is remembered between requests. */
   const thinkPlan = planThink({ requested: b.think === true, assistant: b.assistant, assistants: ASSIST, multimodal: videoRequested || audioRequested || visionRequested });
   const thinkBoost = thinkPlan.applied && !videoRequested && !audioRequested && !visionRequested;
+  /* Smart Response level (response-level.js): answer budget, provider wait, review pass and one short guide. */
+  const levelPlan = planResponseLevel({ level: b.responseLevel, assistant: b.assistant, think: thinkPlan.applied, multimodal: videoRequested || audioRequested || visionRequested });
+  const levelTokens = effectiveTokens(levelPlan, b.max_tokens);
   if (thinkPlan.requested) runtimeMetrics.thinkRequests++;
   if (thinkPlan.upgraded) key = process.env[`NVIDIA_${ASSIST[thinkPlan.lane].env}_KEY`] || process.env.NVIDIA_API_KEY || key;
   const rawHumanizerMessage = [...b.messages].reverse().find(message => message?.role === 'user')?.content;
@@ -1949,6 +1954,10 @@ async function chat(req, res, user) {
   let sys = a.sys;
   if (b.assistant !== 'humanize') sys += '\n\nYou have no tools you can call. Never reply with JSON such as {"tool": "search", ...} or any other tool-call or function-call text. If you could not look something up, say so in plain words and tell the user what you can do instead.';
   if (thinkPlan.applied) sys += '\n\n' + THINK_GUIDE;
+  /* The browser already sends its own one-line rule for the chosen level. Use the server guide only when that rule is
+     absent, so one request never carries the same instruction twice. */
+  const clientLevelRule = new RegExp('Smart Response level:\\s*' + levelPlan.level + '\\b', 'i').test(String(b.context?.instructions || ''));
+  if (levelPlan.guide && !clientLevelRule) sys += '\n\n' + levelPlan.guide;
   if (visionRequested) {
     sys += '\n\nIMAGE UNDERSTANDING REQUIRED: The latest user message contains one or more attached images. Inspect the actual visual content before answering. For a question like “What is this?”, identify the most likely visible object or scene, describe the visual evidence briefly, and state uncertainty only where the image genuinely does not support a confident identification. Do not ask the user to clarify merely because they wrote “this”; that refers to the attached image. Never claim you cannot see the image when image data is present. If text is visible, read it when relevant. Do not invent brand, model, or details that are not visible.';
   }
@@ -2099,7 +2108,7 @@ async function chat(req, res, user) {
     : visionRequested
       ? [omni, 'meta/llama-3.2-90b-vision-instruct']
       : [...new Set(thinkPlan.chain)];
-  if (b.assistant === 'humanize') return await humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig: a, thinkPlan, requestCtl, clientGone });
+  if (b.assistant === 'humanize') return await humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig: a, thinkPlan, levelPlan, requestCtl, clientGone });
   /* Connected apps (plugins): used when the message is about an app the person connected, or names one they have not (then they get a Connect button). */
   if (LINUX_ASSISTANTS.has(b.assistant) && b.plugins !== false && !videoRequested && !audioRequested && !visionRequested) {
     const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
@@ -2129,7 +2138,7 @@ async function chat(req, res, user) {
       const providerCtl = new AbortController();
       const providerTimer = setTimeout(
         () => providerCtl.abort(),
-        videoRequested || audioRequested || visionRequested ? 45000 : thinkBoost ? THINK_LIMITS.providerHeaderMs : 12000
+        videoRequested || audioRequested || visionRequested ? 45000 : Math.max(thinkBoost ? THINK_LIMITS.providerHeaderMs : 12000, levelPlan.headerMs)
       );
       let attempt;
       try {
@@ -2140,7 +2149,7 @@ async function chat(req, res, user) {
             model,
             messages: [{ role: 'system', content: sys }, ...msgs],
             temperature: Number.isFinite(b.temperature) ? Math.max(0, Math.min(2, b.temperature)) : thinkTemperature(a.t, thinkPlan.applied),
-            max_tokens: Number.isInteger(b.max_tokens) ? Math.max(16, Math.min(thinkBoost ? THINK_LIMITS.maxTokens : 3072, b.max_tokens)) : (videoRequested || audioRequested ? 3072 : thinkBoost ? THINK_LIMITS.maxTokens : b.assistant === 'flash' ? 2048 : 3072),
+            max_tokens: levelTokens,
             ...(videoRequested || audioRequested || visionRequested ? { chat_template_kwargs: { enable_thinking: false } } : {}),
             ...(videoRequested ? { mm_processor_kwargs: { use_audio_in_video: true } } : {}),
             stream: true
@@ -2198,10 +2207,12 @@ async function chat(req, res, user) {
   }
   const verifyAnswer = shouldReviewResearchAnswer({
     hasSearchEvidence: shouldResearch && sources.length > 0,
-    requestedReview: !shouldResearch && (b.intelligence?.review === true || thinkPlan.applied),
+    /* A continuation finishes a half-written answer: never rewrite it through the review pass. */
+    requestedReview: b.continuation !== true && !shouldResearch && (b.intelligence?.review === true || thinkPlan.applied || levelPlan.review),
     hasMultimodalInput: videoRequested || audioRequested || visionRequested
   });
   if (thinkPlan.requested && !res.destroyed) res.write('data: ' + JSON.stringify({ viora_think: thinkReport(thinkPlan, { model: selectedModel, review: verifyAnswer }) }) + '\n\n');
+  if (!res.destroyed) res.write('data: ' + JSON.stringify({ viora_level: levelReport(levelPlan, { review: verifyAnswer, maxTokens: levelTokens }) }) + '\n\n');
   const write = async chunk => {
     if (res.destroyed || clientGone) return false;
     if (!res.write(chunk)) await new Promise(resolve => res.once('drain', resolve));
@@ -2281,8 +2292,9 @@ async function chat(req, res, user) {
 
     let review = null;
     // Everyday Flash chat skips the second model call, so a reply finishes as soon as it is written.
-    const quickReply = b.assistant === 'flash' && !thinkPlan.applied && !sources.length && !b.page;
-    if (draft.trim() && !quickReply) {
+    const quickReply = b.assistant === 'flash' && !thinkPlan.applied && !levelPlan.review && !sources.length && !b.page;
+    /* A continuation finishes a half-written answer, so it keeps its own text and is never reviewed or repaired. */
+    if (draft.trim() && !quickReply && b.continuation !== true) {
       const questionContext = msgs.slice(-8).map(m => ({ role: m.role, content: typeof m.content === 'string' ? m.content.slice(0, 3000) : '[multimodal content]' }));
       const reviewModel = [...modelChain].reverse().find(model => model !== selectedModel) || selectedModel;
       review = await reviewAnswer(key, reviewModel, questionContext, draft, sources, b.page);
@@ -2309,7 +2321,7 @@ async function chat(req, res, user) {
                 model: retryModel,
                 messages: [{ role: 'system', content: sys + '\n\nSELF-CORRECTION: Recheck the answer against the user’s request. Fix material errors or omissions, preserve supported details, and do not invent sources or claim independent verification.' }, ...repairMessages],
                 temperature: thinkTemperature(a.t, thinkPlan.applied),
-                max_tokens: thinkBoost ? THINK_LIMITS.maxTokens : b.assistant === 'flash' ? 2048 : 3072,
+                max_tokens: levelTokens,
                 stream: true
               }),
               signal: AbortSignal.any([repairCtl.signal, requestCtl.signal])
@@ -2344,6 +2356,15 @@ async function chat(req, res, user) {
       }
       await write('data: ' + JSON.stringify({ viora_quality: { reviewed: true, retried: review.retry } }) + '\n\n');
     }
+    /* Deterministic quality notes (intelligence.js): a number, link or quotation lost in an edit, a code block that
+       failed a syntax check, or a claim that code was run. Measured from the answer that was shown, never guessed, and
+       only on the careful path, so simple chat keeps its speed. */
+    try {
+      const qualityInfo = qualityNotes({ intent, messages: msgs, reply: draft, assistant: b.assistant });
+      if (qualityInfo?.notes?.length && !res.destroyed && !res.writableEnded) {
+        await write('data: ' + JSON.stringify({ viora_notes: { notes: qualityInfo.notes.slice(0, 3) } }) + '\n\n');
+      }
+    } catch (e) { console.warn('quality notes unavailable:', e?.message || e); }
     if (!res.destroyed && !res.writableEnded) {
       await write('data: [DONE]\n\n');
       reportProgress('complete', 'Response complete');
