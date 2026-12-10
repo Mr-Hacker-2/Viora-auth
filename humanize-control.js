@@ -109,9 +109,25 @@ export function sentenceRhythm(text) {
   const sd = Math.sqrt(lengths.reduce((a, b) => a + (b - mean) ** 2, 0) / lengths.length);
   return { sentences: lengths.length, variation: sd / mean };
 }
-/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat }. */
-export function checkHumanStyle(draft, output) {
-  const tells = newAiTells(draft, output);
+/* Patterns with no ordinary meaning to protect. In a real rewrite these must go even when the draft had them: removing them is the
+   point of the Humanizer. Words such as "foster" or "robust" are left out because they are often meant literally. */
+const ALWAYS_REMOVE = new Set(['delve', 'tapestry', 'testament', 'important to note', 'today\'s world', 'realm', 'navigate', 'furthermore', 'multifaceted', 'vital role', 'unlock', 'shed light', 'not only']);
+const unquoted = text => String(text || '').replace(/"[^"\n]*"|“[^”\n]*”/g, ' ');
+/* Light, grammar-only and keep-my-voice requests ask for the writer's wording to stay. The website states the mode in its instructions. */
+export function keepsWording(message) {
+  const text = String(message || ''), end = text.lastIndexOf('JSON data: ');
+  return /Editing mode: (?:Make minimal changes|Correct grammar|Make only the edits needed)/.test(end < 0 ? '' : text.slice(0, end));
+}
+/* Remove em dashes the model introduced. A draft that uses them keeps them. */
+export function tidyRewrite(draft, output) {
+  const text = String(output || '');
+  return String(draft || '').includes('—') ? text : text.replace(/(?<=\S)[ \t]*—[ \t]*(?=\S)/g, ', ');
+}
+/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat }.
+   With rewrite on, stock phrases carried over from the draft count too, not only new ones. */
+export function checkHumanStyle(draft, output, { rewrite = false } = {}) {
+  const kept = rewrite ? Object.keys(aiTellCounts(unquoted(output))).filter(name => ALWAYS_REMOVE.has(name)) : [];
+  const tells = [...new Set([...newAiTells(draft, output), ...kept])];
   const rhythm = sentenceRhythm(output), source = sentenceRhythm(draft);
   const flat = rhythm.variation != null && rhythm.variation < 0.3 && (source.variation == null || rhythm.variation < source.variation * 0.85);
   return { ok: tells.length === 0 && !flat, tells, flat, variation: rhythm.variation };
