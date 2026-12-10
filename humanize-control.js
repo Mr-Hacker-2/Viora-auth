@@ -116,6 +116,21 @@ export function sentenceRhythm(text) {
   const sd = Math.sqrt(lengths.reduce((a, b) => a + (b - mean) ** 2, 0) / lengths.length);
   return { sentences: lengths.length, variation: sd / mean };
 }
+/* Patterns with no ordinary meaning to protect. In a real rewrite these must go even when the draft had them: removing them is the
+   point of the Humanizer. Words such as "foster" or "robust" are left out because they are often meant literally. */
+const ALWAYS_REMOVE = new Set(['delve', 'tapestry', 'testament', 'important to note', 'today\'s world', 'realm', 'navigate', 'furthermore', 'multifaceted', 'vital role', 'unlock', 'shed light', 'not only']);
+const unquoted = text => String(text || '').replace(/"[^"\n]*"|“[^”\n]*”/g, ' ');
+/* Light, grammar-only and keep-my-voice requests ask for the writer's wording to stay. The website states the mode in its instructions. */
+export function keepsWording(message) {
+  const text = String(message || ''), end = text.lastIndexOf('JSON data: ');
+  return /Editing mode: (?:Make minimal changes|Correct grammar|Make only the edits needed)/.test(end < 0 ? '' : text.slice(0, end));
+}
+/* Remove em dashes the model introduced. A draft that uses them keeps them. */
+export function tidyRewrite(draft, output) {
+  const text = String(output || '');
+  return String(draft || '').includes('—') ? text : text.replace(/(?<=\S)[ \t]*—[ \t]*(?=\S)/g, ', ');
+}
+
 /* prose: leave out list lines, because "- The system shall ..." items are not prose sentences. */
 const sentencesOf = (text, prose = false) => String(text || '').split(/(?<=[.!?])["'”’)]*\s+|\n+/).map(s => s.trim())
   .filter(s => /\w/.test(s) && !(prose && /^(?:[-*•–]|\d+[.)])\s/.test(s)));
@@ -143,9 +158,11 @@ export function paragraphUniformity(text) {
   return { paragraphs: sizes.length, uniform: sd / mean <= 0.15, variation: sd / mean };
 }
 
-/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat, openers, uniformParagraphs }. */
-export function checkHumanStyle(draft, output) {
-  const tells = newAiTells(draft, output);
+/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat, openers, uniformParagraphs }.
+   With rewrite on, stock phrases carried over from the draft count too, not only new ones. */
+export function checkHumanStyle(draft, output, { rewrite = false } = {}) {
+  const kept = rewrite ? Object.keys(aiTellCounts(unquoted(output))).filter(name => ALWAYS_REMOVE.has(name)) : [];
+  const tells = [...new Set([...newAiTells(draft, output), ...kept])];
   const rhythm = sentenceRhythm(output), source = sentenceRhythm(draft);
   const flat = rhythm.variation != null && rhythm.variation < 0.3 && (source.variation == null || rhythm.variation < source.variation * 0.85);
   // Shape habits only count when the rewrite adds them: the writer's own style is never an error.
