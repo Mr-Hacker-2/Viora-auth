@@ -304,3 +304,28 @@ Per-user connected apps that Viora can use from chat. GitHub is the first fully 
 ### Security notes
 
 Server-side OAuth only; secrets and tokens never reach the browser or the admin API. State is signed, expires in 10 minutes and is single-use. Access tokens expire after 8 hours and are renewed with the refresh token (shared across concurrent calls; a rejected refresh marks the connection "needs reconnect"). Inputs are validated against each action's schema (owner, repo and path are strictly checked); outputs are projected onto the declared output schema; provider error bodies are never passed through. Write actions return a signed, 10-minute, single-use confirmation bound to the same account and the exact input; nothing is sent until the person confirms. Plugin results go to the model only inside `untrusted_data` and the prompt says to ignore instructions found there. Rate limits: 40 reads and 10 writes per minute per person per plugin. Executions are logged without content (history per person, recent log for admins with pseudonymous ids).
+
+## Smart Response levels (`response-level.js`)
+
+The website's Low / Balanced / Max / Ultra selector sends `responseLevel` with every chat request. The server now
+honours it instead of ignoring it:
+
+| Level | Answer budget (Flash / other) | Provider wait | Quality review |
+| --- | --- | --- | --- |
+| Low | 1200 / 1600 tokens | 12 s | off |
+| Balanced (default) | 2048 / 3072 tokens | 12 s | off |
+| Max | 3072 / 4096 tokens | 20 s | on |
+| Ultra | 4096 / 6144 tokens | 25 s | on |
+
+- The level adds one short server-side guide to the system prompt, so it still applies if the browser sends no rule of
+  its own. Every guide says a simple question stays short.
+- Think mode never makes the budget smaller; image, audio and video requests keep their fixed 3072-token budget and
+  skip the review pass.
+- The Humanizer is not limited by a level: a rewrite must keep the whole draft, so the level report says it was not
+  applied.
+- A missing or unknown value behaves exactly like Balanced, never like Ultra. A client `max_tokens` can lower the
+  budget but never raise it above the level cap.
+- The level does **not** change the model chain, the temperature, or the research depth. Research depth changes what a
+  request costs in credits, so it stays the person's own choice.
+- Each reply carries `viora_level` with what really happened: level, applied, budget, review, and
+  `researchDepth: "unchanged"`.
