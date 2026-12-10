@@ -216,9 +216,17 @@ export function checkCode(text) {
   return { checked, unchecked: [...unchecked], ok: checked.every(c => c.ok) };
 }
 
-const EXEC_CLAIM = /\b(?:i(?:'ve| have)?\s+(?:just\s+)?(?:ran|run|executed|tested|compiled|verified)\s+(?:this|the|your|it|that)\b|(?:all\s+)?tests?\s+(?:pass(?:ed)?|succeed(?:ed)?)|this\s+(?:code\s+)?(?:runs|ran|works)\s+(?:without|correctly|successfully)\s+(?:errors?|issues?)?|output(?:\s+was)?:\s*```)/i;
+const EXEC_CLAIM = /\b(?:i(?:'ve| have)?\s+(?:just\s+)?(?:ran|run|executed|tested|compiled|verified)\s+(?:this|the|your|it|that)\b|all\s+tests?\s+(?:pass(?:ed)?|succeed(?:ed)?)\b|this\s+(?:code\s+)?(?:runs|ran|works)\s+(?:without|correctly|successfully)\b|output(?:\s+was)?:\s*```)/i;
+/* "If all tests pass", "when the tests pass" and "check that all tests pass" are instructions, not claims. */
+const CONDITIONAL_BEFORE = /\b(?:if|when|whenever|once|unless|until|whether|should|would|might|may|could|expect(?:ed)?|hope(?:fully)?|suppose|assuming|after|before|check|make sure|verify that)\b[^.\n]{0,30}$/i;
 /** True when a reply claims to have executed or tested something. Viora's providers cannot run code. */
-export const claimsExecution = text => EXEC_CLAIM.test(String(text || ''));
+export const claimsExecution = text => {
+  const t = String(text || '');
+  for (const m of t.matchAll(new RegExp(EXEC_CLAIM.source, 'gi'))) {
+    if (!CONDITIONAL_BEFORE.test(t.slice(Math.max(0, m.index - 42), m.index))) return true;
+  }
+  return false;
+};
 
 /** Everything worth telling the person about a finished reply, or null. Never alters the reply itself. */
 export function qualityNotes({ intent, messages, reply, assistant }) {

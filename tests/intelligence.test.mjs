@@ -135,6 +135,11 @@ test('claimsExecution catches claims that code ran, ignores ordinary talk', () =
   assert.equal(claimsExecution("I've executed this and it works."), true);
   assert.equal(claimsExecution('You can run the tests with npm test.'), false);
   assert.equal(claimsExecution('This function returns the sum.'), false);
+  assert.equal(claimsExecution('If all tests pass, deploy to staging.'), false, 'a conditional instruction is not a claim');
+  assert.equal(claimsExecution('When the tests pass, the build deploys.'), false);
+  assert.equal(claimsExecution('Check that all tests pass before you merge.'), false);
+  assert.equal(claimsExecution('Make sure the tests pass first.'), false);
+  assert.equal(claimsExecution('All tests passed after the change.'), true);
 });
 test('qualityNotes: combines checks, stays quiet when everything is fine', () => {
   const messages = [{ role: 'user', content: 'Shorten this:\nSales were 1,500 units in March, 12% above plan, per https://x.io/r' }];
