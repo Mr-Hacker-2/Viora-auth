@@ -82,7 +82,12 @@ const TELLS = [
   ['unlock', /\bunlock(?:s|ed|ing)? (?:the )?(?:full )?(?:potential|power)\b/gi], ['embark', /\bembark(?:s|ed|ing)? on\b/gi],
   ['shed light', /\bshed(?:s|ding)? light on\b|\bpav(?:e|es|ed|ing) the way\b/gi],
   ['not only', /\bnot only\b[^.!?]{3,80}\bbut also\b/gi], ['in conclusion', /\bin conclusion,|\bin summary,|\bto sum up,/gi],
-  ['stands as', /\bstands as (?:a|an)\b|\bserves as (?:a|an)\b/gi]
+  ['stands as', /\bstands as (?:a|an)\b|\bserves as (?:a|an)\b/gi],
+  ['not just', /\bnot (?:just|only)\b[^.!?]{2,60}\b(?:it(?:'|’)?s|it (?:is|was)|but)\b/gi],
+  ['at its core', /\bat (?:its|the) core\b|\bat the heart of\b/gi], ['in a world', /\bin a world (?:where|of)\b/gi],
+  ['dive', /\b(?:dive|dives|diving|dived) (?:in|into|deeper)\b|\blet(?:'|’)?s dive\b/gi], ['unpack', /\bunpack(?:s|ed|ing)?\b/gi],
+  ['elevate', /\belevat(?:e|es|ed|ing)\b/gi], ['comprehensive', /\bcomprehensive(?:ly)?\b/gi], ['nuanced', /\bnuanced\b/gi],
+  ['the world of', /\bin the world of\b/gi]
 ];
 const count = (text, re) => (String(text || '').match(re) || []).length;
 export function aiTellCounts(text) {
@@ -109,10 +114,45 @@ export function sentenceRhythm(text) {
   const sd = Math.sqrt(lengths.reduce((a, b) => a + (b - mean) ** 2, 0) / lengths.length);
   return { sentences: lengths.length, variation: sd / mean };
 }
-/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat }. */
+const sentencesOf = text => String(text || '').split(/(?<=[.!?])["'”’)]*\s+|\n+/).map(s => s.trim()).filter(s => /\w/.test(s));
+
+/* Sentences that all open the same way. "I" is left out: it is normal in first-person writing. Needs 6+ sentences, 4+ repeats
+   and half of them, so a natural draft is not penalised. */
+export function repeatedOpeners(text) {
+  const sentences = sentencesOf(text), counts = new Map();
+  if (sentences.length < 6) return { sentences: sentences.length, word: '', count: 0 };
+  for (const sentence of sentences) {
+    const first = ((sentence.match(/[A-Za-z'’]+/g) || [])[0] || '').toLowerCase();
+    if (first) counts.set(first, (counts.get(first) || 0) + 1);
+  }
+  const [word, count] = [...counts].sort((a, b) => b[1] - a[1])[0] || ['', 0];
+  const lean = word && word !== 'i' && count >= 4 && count / sentences.length >= 0.5;
+  return { sentences: sentences.length, word: lean ? word : '', count: lean ? count : 0 };
+}
+
+/* Paragraphs of near-identical length, the shape of a generated answer. Needs 3+ paragraphs of 20+ words. */
+export function paragraphUniformity(text) {
+  const sizes = String(text || '').split(/\n\s*\n/).map(p => p.trim()).filter(p => /\w/.test(p)).map(humanizeWordCount);
+  if (sizes.length < 3 || sizes.some(n => n < 20)) return { paragraphs: sizes.length, uniform: false, variation: 0 };
+  const mean = sizes.reduce((a, b) => a + b, 0) / sizes.length;
+  const sd = Math.sqrt(sizes.reduce((a, b) => a + (b - mean) ** 2, 0) / sizes.length);
+  return { paragraphs: sizes.length, uniform: sd / mean <= 0.15, variation: sd / mean };
+}
+
+/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat, openers, uniformParagraphs }. */
 export function checkHumanStyle(draft, output) {
   const tells = newAiTells(draft, output);
   const rhythm = sentenceRhythm(output), source = sentenceRhythm(draft);
   const flat = rhythm.variation != null && rhythm.variation < 0.3 && (source.variation == null || rhythm.variation < source.variation * 0.85);
-  return { ok: tells.length === 0 && !flat, tells, flat, variation: rhythm.variation };
+  // Shape habits only count when the rewrite adds them: the writer's own style is never an error.
+  const openers = repeatedOpeners(output), sourceOpeners = repeatedOpeners(draft);
+  const leanOnOpener = openers.count > 0 && openers.count > sourceOpeners.count;
+  const shape = paragraphUniformity(output), sourceShape = paragraphUniformity(draft);
+  const uniformParagraphs = shape.uniform && !(sourceShape.uniform && sourceShape.paragraphs === shape.paragraphs);
+  return {
+    ok: tells.length === 0 && !flat && !leanOnOpener && !uniformParagraphs,
+    tells, flat, variation: rhythm.variation,
+    openers: leanOnOpener ? openers : { sentences: openers.sentences, word: '', count: 0 },
+    uniformParagraphs, paragraphVariation: shape.variation
+  };
 }
