@@ -57,6 +57,20 @@ and the answers to the 5 sign-up questions (`profile.js`). Only the fixed option
 - `POST /api/speak` with `{ "text": "up to 200 characters", "voice": "hannah" }` → `audio/wav` (Bearer token). Voices: `hannah` (default), `autumn`, `diana`, `austin`, `daniel`, `troy`. Square brackets are stripped (Orpheus reads `[word]` as a vocal direction). Limits: 120 requests per minute per account, 5 in flight per account. If the browser hangs up, the request to Groq is cancelled. `GET /api/speak` → `{ available, model, voices, defaultVoice, maxChars }` (never a key). Errors are JSON `{ code, error }`.
 - `GET /api/progress?id=<request-id>` → short-lived research status for the authenticated owner of a chat request (Bearer token); no token is placed in the URL
 
+## Rewards (daily points, fire streak, free year)
+
+Users earn **10 Viora Points** the first time Viora delivers a real answer to them on each of their own calendar days. 10,000 points unlocks a one-time claim for **12 months of Viora Membership**.
+
+- State lives in `rewards/<sha256 of email>.json` (its own object, like `credits/`, so profile writes cannot undo it). It holds points, current and longest streak, the last rewarded day, the saved time zone, a short history, and the claim record. Deleting an account removes its `rewards/` object. In the admin storage inventory `rewards/` is a protected namespace (bulk deletion skips it), because wiping claim records would let a free year be claimed again. `users/` is the membership record the claim writes to.
+- **Only the server adds points.** `earnRewardsOnDelivery` in `server.js` runs when a `/api/chat` response closes with a 2xx status. Errors, cancelled requests and automatic helper calls (chat titles, 64 tokens or fewer) earn nothing. The browser cannot send a points value anywhere.
+- **Once per local day.** The browser sends its IANA time zone (`tz` in the chat body, or `?tz=` on reads). The server validates it, converts the server clock to that zone's calendar day and only rewards a day later than the last rewarded one. All work for one account runs through a per-account queue (one server instance, like credits). Changing the zone cannot farm points: a zone moves "today" by at most one day, so the most anyone can gain is a single day of lead that real time then has to catch up with.
+- **Streak.** Consecutive local days add 1. A missed full day shows 0 straight away and the next use starts a new streak at 1. Points are never lost. The longest streak is kept.
+- **Claim.** `POST /api/rewards/claim` needs 10,000 stored points. It records a pending claim id, then applies the membership by writing the same `premium: { active, until }` record the admin "grant premium" route writes (stacking 12 months after any time already granted; an account with a no-end-date membership is left as it is), then marks the claim completed. Repeating the claim returns 409. A crash between the steps is repaired by the next attempt using the same claim id, so a year is never added twice. An audit event is written to `admin/audit/`.
+
+Routes (Bearer token): `GET /api/rewards?tz=` (state), `POST /api/rewards/ack` (hides the "+10 Points Earned!" notice, changes nothing else), `POST /api/rewards/claim`.
+
+Tests: `tests/rewards.test.mjs` (clock-controlled unit tests) and `tests/rewards-api.test.mjs` (the real server with a fake bucket and fake model).
+
 ## Pro Search
 
 The chat route accepts `researchMode: "quick" | "deep"` and an optional opaque `researchRequestId`.
