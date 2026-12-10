@@ -30,6 +30,7 @@ import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
 import { createCreditService, CreditError, FEATURE_CATALOG, creditKey, chatCost as creditsChatCost } from './credits.js';
+import { createRewardsService, RewardError, addMonths, validTimeZone, rewardKey } from './rewards.js';
 import { createEngineClient, linuxUserHash } from './linux-client.js';
 import { createLinuxCredits } from './linux-credits.js';
 import { likelyNeedsLinux, runAgent, SYSTEM_PROMPT as LINUX_SYSTEM_PROMPT } from './linux-agent.js';
@@ -211,6 +212,49 @@ async function creditExempt(user, config) {
   }
   return (config.exemptAdmins && hit.admin) || (config.exemptPremium && hit.premium);
 }
+/* ================= Rewards (rewards.js) =================
+   Points and streaks are earned only here, on the server, when a real AI answer has been delivered. The free-year
+   reward uses the same premium record that the admin "grant premium" route writes, so credits, plan display and
+   every other premium check treat it exactly like a granted membership. */
+async function grantRewardMembership(email, { claimId, months }) {
+  const who = normEmail(email), key = userKey(who);
+  return await withAccountLock(key, async () => {
+    const record = await getJson(key);
+    if (!record) throw new RewardError(404, 'no_account', 'Your account record was not found.');
+    /* Repeating the same claim (after a crash or a retry) must not add a second year. */
+    if (record.premium?.rewardClaimId === claimId) return { until: record.premium.until || null, already: true };
+    const nowMs = Date.now(), active = premiumActive(record);
+    let premium;
+    if (active && !record.premium.until) {
+      /* Already a membership with no end date: nothing to extend, but the claim is recorded so it cannot repeat. */
+      premium = { ...record.premium, rewardClaimId: claimId };
+    } else {
+      const base = active ? Date.parse(record.premium.until) : nowMs; // stack on top of time already paid or granted
+      premium = { active: true, until: new Date(addMonths(base, months)).toISOString(), grantedBy: 'viora-rewards', at: new Date(nowMs).toISOString(), rewardClaimId: claimId };
+    }
+    record.premium = premium;
+    await putJson(key, record);
+    creditPlanCache.delete(who); // credits and plan views see the membership at once
+    await writeAdminAudit('viora-rewards', 'premium_granted', who, 'success', { source: 'rewards', claimId, months, until: premium.until || null });
+    return { until: premium.until || null, already: false };
+  });
+}
+const rewards = createRewardsService({ getJson, putJson, grantMembership: grantRewardMembership, ready: b2Ready });
+const rewardTz = (req, u, body) => { const tz = (body && body.tz) || u?.searchParams?.get('tz') || ''; return validTimeZone(tz) ? tz : undefined; };
+/** After a chat answer was delivered (2xx), earn the day's points. Never throws and never delays the answer. */
+function earnRewardsOnDelivery(res, user, body) {
+  if (!b2Ready()) return;
+  res.once('close', () => {
+    const delivered = res.headersSent && res.statusCode >= 200 && res.statusCode < 300 && !res.vioraUndelivered;
+    if (!delivered) return;
+    (async () => {
+      /* Short internal helper calls (automatic chat titles) are not "using Viora"; only real answers earn. */
+      const config = await credits.getConfig().catch(() => null);
+      if (config && creditsChatCost(body, config).feature === 'utility') return;
+      await rewards.recordActivity(normEmail(user.email), { tz: validTimeZone(body?.tz) ? body.tz : undefined });
+    })().catch(error => console.error('[rewards] could not record activity:', error?.message || error));
+  });
+}
 const creditHeader = (reservation) => reservation?.credits ? JSON.stringify({ remaining: reservation.credits.remaining, total: reservation.credits.total, used: reservation.credits.used, resetAt: reservation.credits.resetAt, cost: reservation.cost, feature: reservation.feature }) : null;
 /** Charges an AI request before it runs. Returns the reservation, or null after it has already answered the request (402/409/503).
     The credits are given back automatically if the response ends without a successful (2xx) answer. */
@@ -303,6 +347,7 @@ async function deleteAccountStorageVersions(email, digest) {
     { prefix: userKey(email), exact: true },
     { prefix: plannerKey(email), exact: true },
     { prefix: creditKey(email), exact: true },
+    { prefix: rewardKey(email), exact: true },
     // Lookup data from the removed Personal Intelligence feature may still exist for older accounts; keep purging it on deletion.
     { prefix: `intel/${digest}.json`, exact: true },
     { prefix: `intel/${digest}.jobs.json`, exact: true },
@@ -1862,6 +1907,7 @@ async function chat(req, res, user) {
      If no answer is delivered the credits are returned when the response closes. */
   const charged = await chargeCredits(req, res, user, { feature: b.assistant, cost: config => creditsChatCost(b, config).cost, requestId: b.creditRequestId, detail: { assistant: b.assistant, think: b.think === true, research: b.researchMode === 'deep' ? 'deep' : undefined } });
   if (!charged) return;
+  earnRewardsOnDelivery(res, user, b);
   const dupStarted = inflightChats.get(dupKey);
   if (dupStarted && Date.now() - dupStarted.at < 4000) return json(res, 409, { error: 'This message is already being answered.' });
   const dupEntry = { at: Date.now() };
@@ -2773,6 +2819,32 @@ http.createServer(async (req, res) => {
       } catch (error) {
         console.error('[credits] status failed:', error?.message || error);
         return json(res, 503, { error: 'Your credits could not be read right now.' });
+      }
+    }
+
+    // Rewards: points, fire streak and the free-membership claim. Points are only ever added by the server (see earnRewardsOnDelivery).
+    if (u.pathname === '/api/rewards' || u.pathname === '/api/rewards/ack' || u.pathname === '/api/rewards/claim') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      const email = normEmail(user.email);
+      const isRead = u.pathname === '/api/rewards';
+      if (isRead ? req.method !== 'GET' : req.method !== 'POST') return json(res, 405, { error: isRead ? 'Rewards can only be read here.' : 'Use POST for this.' });
+      if (limited('rewards:' + email, isRead ? 90 : 20)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+      if (!b2Ready()) return json(res, 503, { error: 'Rewards need account storage, which is not configured.' });
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        let body = {};
+        if (!isRead) { try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); } }
+        const tz = rewardTz(req, u, body);
+        if (isRead) return json(res, 200, await rewards.status(email, { tz }));
+        if (u.pathname === '/api/rewards/ack') return json(res, 200, await rewards.acknowledge(email, { tz }));
+        const result = await rewards.claim(email, { tz });
+        await writeAdminAudit(email, 'rewards_claimed', email, 'success', { months: result.rewardMonths, until: result.claim?.until || null });
+        return json(res, 200, { ok: true, rewards: result, plan: planOf(await getJson(userKey(email))) });
+      } catch (error) {
+        if (error instanceof RewardError) return json(res, error.status, { error: error.message, code: error.code, ...(error.extra || {}) });
+        console.error('[rewards] request failed:', error?.message || error);
+        return json(res, 503, { error: 'Your rewards could not be updated right now. Nothing was lost; please try again.' });
       }
     }
 
