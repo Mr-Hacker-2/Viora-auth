@@ -2356,6 +2356,15 @@ async function chat(req, res, user) {
       }
       await write('data: ' + JSON.stringify({ viora_quality: { reviewed: true, retried: review.retry } }) + '\n\n');
     }
+    /* Deterministic quality notes (intelligence.js): a number, link or quotation lost in an edit, a code block that
+       failed a syntax check, or a claim that code was run. Measured from the answer that was shown, never guessed, and
+       only on the careful path, so simple chat keeps its speed. */
+    try {
+      const qualityInfo = qualityNotes({ intent, messages: msgs, reply: draft, assistant: b.assistant });
+      if (qualityInfo?.notes?.length && !res.destroyed && !res.writableEnded) {
+        await write('data: ' + JSON.stringify({ viora_notes: { notes: qualityInfo.notes.slice(0, 3) } }) + '\n\n');
+      }
+    } catch (e) { console.warn('quality notes unavailable:', e?.message || e); }
     if (!res.destroyed && !res.writableEnded) {
       await write('data: [DONE]\n\n');
       reportProgress('complete', 'Response complete');

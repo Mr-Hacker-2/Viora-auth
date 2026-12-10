@@ -18,7 +18,7 @@ const makeToken = email => {
 const freePort = () => new Promise((resolve, reject) => { const s = http.createServer(); s.once('error', reject); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
 const sse = obj => 'data: ' + JSON.stringify(obj) + '\n\n';
 
-function startMockProvider() {
+function startMockProvider(reply = 'Draft answer.') {
   const calls = [];
   const server = http.createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -31,7 +31,7 @@ function startMockProvider() {
     }
     const humanizer = system.includes('You are Viora Humanizer');
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    res.write(sse({ choices: [{ delta: { content: humanizer ? 'The report covers the topic and reads clearly.' : 'Draft answer.' } }] }));
+    res.write(sse({ choices: [{ delta: { content: humanizer ? 'The report covers the topic and reads clearly.' : reply } }] }));
     res.write(sse({ choices: [{ delta: {}, finish_reason: 'stop' }] }));
     res.end('data: [DONE]\n\n');
   });
@@ -152,6 +152,18 @@ test('a continuation is never reviewed, even at Ultra', { timeout: 60000 }, asyn
   assert.equal(result.events.some(e => e.viora_quality || e.viora_retry), false, 'the page is not told an answer was reviewed or repaired');
   assert.equal(result.level.review, false);
   assert.equal(result.level.maxTokens, 3072, 'Ultra still keeps its own budget for Flash');
+});
+
+test('a careful answer gets real quality notes, and simple chat does not pay for them', { timeout: 60000 }, async t => {
+  const provider = await startMockProvider('Here is the code:\n```js\nconst = 1;\n```');
+  const { base, child } = await startServer(provider.port);
+  t.after(() => { child.kill(); provider.close(); });
+  const careful = await chat(base, 'notes@example.test', { assistant: 'flash', responseLevel: 'max', messages: question });
+  const notes = careful.events.find(e => e.viora_notes)?.viora_notes;
+  assert.ok(notes, 'the page is told what is wrong with the answer');
+  assert.match(notes.notes.join(' '), /syntax check/i, 'the broken code block is named');
+  const quick = await chat(base, 'quick@example.test', { assistant: 'flash', messages: question });
+  assert.equal(quick.events.some(e => e.viora_notes), false, 'a normal reply runs no note pass');
 });
 
 test('the client level rule and the server guide are not both sent', { timeout: 60000 }, async t => {
