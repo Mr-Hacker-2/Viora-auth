@@ -82,7 +82,12 @@ const TELLS = [
   ['unlock', /\bunlock(?:s|ed|ing)? (?:the )?(?:full )?(?:potential|power)\b/gi], ['embark', /\bembark(?:s|ed|ing)? on\b/gi],
   ['shed light', /\bshed(?:s|ding)? light on\b|\bpav(?:e|es|ed|ing) the way\b/gi],
   ['not only', /\bnot only\b[^.!?]{3,80}\bbut also\b/gi], ['in conclusion', /\bin conclusion,|\bin summary,|\bto sum up,/gi],
-  ['stands as', /\bstands as (?:a|an)\b|\bserves as (?:a|an)\b/gi]
+  ['stands as', /\bstands as (?:a|an)\b|\bserves as (?:a|an)\b/gi],
+  ['not just', /\bnot (?:just|only)\b[^.!?]{2,60}\b(?:it(?:'|’)?s|it (?:is|was)|but)\b/gi],
+  ['at its core', /\bat (?:its|the) core\b|\bat the heart of\b/gi], ['in a world', /\bin a world (?:where|of)\b/gi],
+  ['dive', /\b(?:dive|dives|diving|dived) (?:in|into|deeper)\b|\blet(?:'|’)?s dive\b/gi], ['unpack', /\bunpack(?:s|ed|ing)?\b/gi],
+  ['elevate', /\belevat(?:e|es|ed|ing)\b/gi], ['comprehensive', /\bcomprehensive(?:ly)?\b/gi], ['nuanced', /\bnuanced\b/gi],
+  ['the world of', /\bin the world of\b/gi]
 ];
 const count = (text, re) => (String(text || '').match(re) || []).length;
 export function aiTellCounts(text) {
@@ -92,18 +97,20 @@ export function aiTellCounts(text) {
   if (dashes) counts['em dash'] = dashes;
   return counts;
 }
+/* Ordinary words that are fine once. Only a repeated habit counts as machine-written. */
+const SOFT_TELLS = new Set(['comprehensive', 'elevate', 'dive', 'unpack']);
 /* Tells the rewrite introduced: any pattern that appears more often than in the draft. */
 export function newAiTells(draft, output) {
   const before = aiTellCounts(draft), after = aiTellCounts(output), added = [];
   for (const [name, n] of Object.entries(after)) {
-    const allowed = name === 'em dash' ? Math.max(1, before[name] || 0) : (before[name] || 0);
+    const allowed = name === 'em dash' ? Math.max(1, before[name] || 0) : (before[name] || 0) + (SOFT_TELLS.has(name) ? 1 : 0);
     if (n > allowed) added.push(name);
   }
   return added;
 }
 /* Sentences of near-identical length are a strong machine signal. Only judged on 8+ sentences. */
 export function sentenceRhythm(text) {
-  const lengths = String(text || '').split(/(?<=[.!?])\s+/).map(sentence => humanizeWordCount(sentence)).filter(Boolean);
+  const lengths = sentencesOf(text).map(sentence => humanizeWordCount(sentence)).filter(Boolean);
   if (lengths.length < 8) return { sentences: lengths.length, variation: null };
   const mean = lengths.reduce((a, b) => a + b, 0) / lengths.length;
   const sd = Math.sqrt(lengths.reduce((a, b) => a + (b - mean) ** 2, 0) / lengths.length);
@@ -123,12 +130,51 @@ export function tidyRewrite(draft, output) {
   const text = String(output || '');
   return String(draft || '').includes('—') ? text : text.replace(/(?<=\S)[ \t]*—[ \t]*(?=\S)/g, ', ');
 }
-/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat }.
+
+/* prose: leave out list lines, because "- The system shall ..." items are not prose sentences. */
+const sentencesOf = (text, prose = false) => String(text || '').split(/(?<=[.!?])["'”’)]*\s+|\n+/).map(s => s.trim())
+  .filter(s => /\w/.test(s) && !(prose && /^(?:[-*•–]|\d+[.)])\s/.test(s)));
+
+/* Sentences that all open the same way. "I" is left out: it is normal in first-person writing. Needs 6+ sentences, 4+ repeats
+   and half of them, so a natural draft is not penalised. List items are not counted. */
+export function repeatedOpeners(text) {
+  const sentences = sentencesOf(text, true), counts = new Map();
+  if (sentences.length < 6) return { sentences: sentences.length, word: '', count: 0 };
+  for (const sentence of sentences) {
+    const first = ((sentence.match(/[A-Za-z'’]+/g) || [])[0] || '').toLowerCase();
+    if (first) counts.set(first, (counts.get(first) || 0) + 1);
+  }
+  const [word, count] = [...counts].sort((a, b) => b[1] - a[1])[0] || ['', 0];
+  const lean = !!word && word !== 'i' && count >= 4 && count / sentences.length >= 0.5;
+  return lean ? { sentences: sentences.length, word, count } : { sentences: sentences.length, word: '', count: 0 };
+}
+
+/* Paragraphs of near-identical length, the shape of a generated answer. Needs 3+ paragraphs of 20+ words. */
+export function paragraphUniformity(text) {
+  const sizes = String(text || '').split(/\n\s*\n/).map(p => p.trim()).filter(p => /\w/.test(p)).map(humanizeWordCount);
+  if (sizes.length < 3 || sizes.some(n => n < 20)) return { paragraphs: sizes.length, uniform: false, variation: 0 };
+  const mean = sizes.reduce((a, b) => a + b, 0) / sizes.length;
+  const sd = Math.sqrt(sizes.reduce((a, b) => a + (b - mean) ** 2, 0) / sizes.length);
+  return { paragraphs: sizes.length, uniform: sd / mean <= 0.15, variation: sd / mean };
+}
+
+/* Quality check run only after the rewrite already passed every meaning check. Returns { ok, tells, flat, openers, uniformParagraphs }.
    With rewrite on, stock phrases carried over from the draft count too, not only new ones. */
 export function checkHumanStyle(draft, output, { rewrite = false } = {}) {
   const kept = rewrite ? Object.keys(aiTellCounts(unquoted(output))).filter(name => ALWAYS_REMOVE.has(name)) : [];
   const tells = [...new Set([...newAiTells(draft, output), ...kept])];
   const rhythm = sentenceRhythm(output), source = sentenceRhythm(draft);
   const flat = rhythm.variation != null && rhythm.variation < 0.3 && (source.variation == null || rhythm.variation < source.variation * 0.85);
-  return { ok: tells.length === 0 && !flat, tells, flat, variation: rhythm.variation };
+  // Shape habits only count when the rewrite adds them: the writer's own style is never an error.
+  const openers = repeatedOpeners(output), sourceOpeners = repeatedOpeners(draft);
+  const leanOnOpener = openers.count > 0 && openers.count > sourceOpeners.count;
+  const shape = paragraphUniformity(output), sourceShape = paragraphUniformity(draft);
+  // Even paragraphs are only a fault when the draft was not already even; a rewrite may add or merge a paragraph.
+  const uniformParagraphs = shape.uniform && !sourceShape.uniform;
+  return {
+    ok: tells.length === 0 && !flat && !leanOnOpener && !uniformParagraphs,
+    tells, flat, variation: rhythm.variation,
+    openers: leanOnOpener ? openers : { sentences: openers.sentences, word: '', count: 0 },
+    uniformParagraphs, paragraphVariation: shape.variation
+  };
 }

@@ -49,7 +49,7 @@ test('extracts the exact JSON draft from the Studio prompt and tolerates legacy 
   assert.equal(humanizeWordCount('One café has 2 items.'), 5);
 });
 
-import { aiTellCounts, checkHumanStyle, newAiTells, sentenceRhythm } from '../humanize-control.js';
+import { aiTellCounts, checkHumanStyle, newAiTells, paragraphUniformity, repeatedOpeners, sentenceRhythm } from '../humanize-control.js';
 
 test('rewording a sentence-initial word is not treated as losing a name', () => {
   const draft = 'Yesterday we drove to Paris with Maria. However, the trip took 6 hours. Later, Maria slept.';
@@ -80,6 +80,39 @@ test('even sentence lengths are flagged, uneven ones are not', () => {
   assert.equal(checkHumanStyle('A plain draft here.', even).flat, true);
   assert.equal(checkHumanStyle('A plain draft here.', uneven).ok, true);
   assert.equal(sentenceRhythm('Too short. Only two.').variation, null);
+});
+
+test('newer stock framings are caught only when the rewrite adds them', () => {
+  assert.deepEqual(newAiTells('We fixed the bug.', 'We fixed the bug, and at its core it was not just a typo, it was a design flaw.').sort(), ['at its core', 'not just']);
+  assert.deepEqual(newAiTells('At its core the idea is sound.', 'At its core, the idea is sound.'), [], 'the writer\'s own phrase is not penalised');
+  assert.deepEqual(newAiTells('Contact me.', 'A comprehensive, nuanced plan.').sort(), ['nuanced'], 'ordinary words are fine once');
+  assert.deepEqual(newAiTells('Contact me.', 'Let\'s dive in. Then we dive into the plan. This comprehensive guide is comprehensive, and we elevate the result by elevating the tone.').sort(), ['comprehensive', 'dive', 'elevate'], 'a repeated habit counts');
+});
+
+test('a rewrite that leans on one sentence opener is flagged; varied writing is not', () => {
+  const draft = 'We wrote the plan on Monday. It is simple and cheap. Speed matters, and so does safety. On Friday we finished it. Nobody complained.';
+  const lean = 'The plan is simple. The plan is cheap. The plan is fast. The plan is safe. The plan is done. We met on Friday.';
+  assert.equal(repeatedOpeners(lean).word, 'the');
+  assert.equal(repeatedOpeners(lean).count, 5);
+  assert.equal(checkHumanStyle(draft, lean).openers.count, 5);
+  assert.equal(checkHumanStyle(draft, draft).openers.count, 0, 'the draft\'s own shape is not an error');
+  const short = 'The plan is simple. The plan is cheap. The plan is fast.';
+  assert.equal(repeatedOpeners(short).count, 0, 'too few sentences to call it a habit');
+  const list = '- The system shall log in.\n- The system shall log out.\n- The system shall save.\n- The system shall load.\n- The system shall stop.\n- The system shall start.';
+  assert.equal(repeatedOpeners(list).count, 0, 'list items are not prose sentences');
+  assert.equal(checkHumanStyle('A short draft.', list).openers.count, 0);
+});
+
+test('paragraphs of the same length are flagged only when the rewrite adds them', () => {
+  const para = () => Array.from({ length: 30 }, (_, i) => 'word' + i).join(' ') + '.';
+  const uniform = [para(), para(), para()].join('\n\n');
+  const varied = [para(), 'Short one here.', Array.from({ length: 22 }, (_, i) => 'more' + i).join(' ') + '.'].join('\n\n');
+  assert.equal(paragraphUniformity(uniform).uniform, true);
+  assert.equal(paragraphUniformity(varied).uniform, false);
+  assert.equal(checkHumanStyle(varied, uniform).uniformParagraphs, true);
+  assert.equal(checkHumanStyle(uniform, uniform).uniformParagraphs, false, 'the writer\'s own shape is not an error');
+  assert.equal(checkHumanStyle(uniform, [para(), para(), para(), para()].join('\n\n')).uniformParagraphs, false, 'an already even draft stays the writer\'s choice when a paragraph is added');
+  assert.equal(paragraphUniformity('One paragraph only.\nStill the same one.').uniform, false, 'a single block is not compared');
 });
 
 import { keepsWording, tidyRewrite } from '../humanize-control.js';
