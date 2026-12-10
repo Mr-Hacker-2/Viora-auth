@@ -7,7 +7,7 @@ import { QUESTIONS, cleanAnswers, profileText } from './profile.js';
 import { contextualResearchQuery, heuristicResearchDecision, researchLimits, researchMode, researchReviewRequiresRetry, shouldReviewResearchAnswer } from './research.js';
 import { buildResearchContext, searchWeb } from './web-search.js';
 import { createSseCompletionTracker, peekForContent, replayStream } from './stream-completion.js';
-import { MAX_HUMANIZE_CHARS, MAX_HUMANIZE_WORDS, checkHumanStyle, extractHumanizeDraft, humanizeWordCount, validateHumanizeOutput } from './humanize-control.js';
+import { MAX_HUMANIZE_CHARS, MAX_HUMANIZE_WORDS, checkHumanStyle, extractHumanizeDraft, humanizeWordCount, keepsWording, tidyRewrite, validateHumanizeOutput } from './humanize-control.js';
 import { createVoiceService } from './transcribe.js';
 import { createSpeechService, SpeechError } from './speech.js';
 import { systemFor, heuristicIntent, modelIntent, modelResearchDecision, taskGuide, qualityNotes, EDIT_TASKS } from './intelligence.js';
@@ -1757,7 +1757,8 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
     return !res.destroyed && !clientGone;
   };
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no', ...cors() });
-  const draft = extractHumanizeDraft([...msgs].reverse().find(message => message.role === 'user')?.content);
+  const request = [...msgs].reverse().find(message => message.role === 'user')?.content;
+  const draft = extractHumanizeDraft(request), rewrite = !keepsWording(request);
   let retryGuidance = '', styleAttempts = 0, bestStyled = null;
   const draftWords = humanizeWordCount(draft);
   const maxTokens = Math.min(32768, Math.max(4096, Math.ceil(draftWords * 2.4) + 2048)); // room for reasoning models, scaled to the draft
@@ -1765,7 +1766,7 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
     await write('data: ' + JSON.stringify({ viora_meta: { model, modelHeaderMs: Date.now() - startedAt } }) + '\n\n');
     if (thinkPlan?.requested) await write('data: ' + JSON.stringify({ viora_think: thinkReport(thinkPlan, { model, review: false }) }) + '\n\n');
     if (levelPlan) await write('data: ' + JSON.stringify({ viora_level: levelReport(levelPlan) }) + '\n\n');
-    await write('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n');
+    await write('data: ' + JSON.stringify({ choices: [{ delta: { content: tidyRewrite(draft, text) } }] }) + '\n\n');
     await write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
     await write('data: [DONE]\n\n');
     if (!res.writableEnded) res.end();
@@ -1824,7 +1825,7 @@ async function humanizeChatStream({ res, key, sys, msgs, modelChain, modelConfig
         if (quality.ok) {
           clearTimeout(timer); modelOk(model);
           // The meaning is intact. Now judge whether it reads like a person wrote it; one more attempt is made if it does not.
-          const style = checkHumanStyle(draft, responseText);
+          const style = checkHumanStyle(draft, tidyRewrite(draft, responseText), { rewrite });
           const score = style.tells.length + (style.flat ? 1 : 0);
           if (!bestStyled || score < bestStyled.score) bestStyled = { model, text: responseText, score, startedAt };
           if (style.ok || styleAttempts >= 1 || index === modelChain.length - 1) { await deliver(bestStyled.model, bestStyled.text, bestStyled.startedAt); return; }

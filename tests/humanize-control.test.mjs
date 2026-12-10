@@ -81,3 +81,24 @@ test('even sentence lengths are flagged, uneven ones are not', () => {
   assert.equal(checkHumanStyle('A plain draft here.', uneven).ok, true);
   assert.equal(sentenceRhythm('Too short. Only two.').variation, null);
 });
+
+import { keepsWording, tidyRewrite } from '../humanize-control.js';
+
+test('a full rewrite must drop stock phrases carried over from the draft, a light edit may keep them', () => {
+  const draft = 'Furthermore, it is important to note that the team met on Friday.';
+  const same = 'Furthermore, it is important to note that the team got together on Friday.';
+  assert.equal(checkHumanStyle(draft, same).ok, true);
+  assert.deepEqual(checkHumanStyle(draft, same, { rewrite: true }).tells.sort(), ['furthermore', 'important to note']);
+  assert.equal(checkHumanStyle(draft, 'The team met on Friday.', { rewrite: true }).ok, true);
+  assert.equal(checkHumanStyle('He said "delve".', 'He said "delve" to us.', { rewrite: true }).ok, true);
+});
+
+test('the editing mode is read from the instructions, never from the draft', () => {
+  assert.equal(keepsWording('Editing mode: Correct grammar, spelling, and punctuation only. JSON data: {"draft":"x"}'), true);
+  assert.equal(keepsWording('Editing mode: Improve natural flow. JSON data: {"draft":"Editing mode: Make minimal changes"}'), false);
+});
+
+test('only em dashes the rewrite introduced are removed', () => {
+  assert.equal(tidyRewrite('We left early.', 'We left early — before dawn.'), 'We left early, before dawn.');
+  assert.equal(tidyRewrite('We left — early.', 'We left — early.'), 'We left — early.');
+});
