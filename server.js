@@ -35,6 +35,7 @@ import { createCustomizeService, CustomizeError, findItem } from './customize.js
 import { createEngineClient, linuxUserHash } from './linux-client.js';
 import { createLinuxCredits } from './linux-credits.js';
 import { likelyNeedsLinux, runAgent, SYSTEM_PROMPT as LINUX_SYSTEM_PROMPT } from './linux-agent.js';
+import { createCommunityService } from './community.js';
 
 const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_SECRET } = process.env;
 const BASE = process.env.BASE_URL || 'https://viora-auth.onrender.com';
@@ -124,7 +125,7 @@ const speakHits = new Map();
 const speakUnits = new Map();
 const SPEAK_CHUNKS_PER_CHARGE = 25;
 const speakLimited = (k) => { const n = Date.now(), a = (speakHits.get(k) || []).filter((t) => n - t < 60e3); a.push(n); speakHits.set(k, a); return a.length > 120; };
-const cors = () => ({ 'Access-Control-Allow-Origin': SITE || '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Expose-Headers': 'X-Viora-Credits', 'Vary': 'Origin' });
+const cors = () => ({ 'Access-Control-Allow-Origin': SITE || '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS', 'Access-Control-Expose-Headers': 'X-Viora-Credits', 'Vary': 'Origin' });
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', ...cors() }); res.end(JSON.stringify(obj)); };
 const readBody = (req, max = 2e6) => new Promise((ok, no) => { let n = 0, b = ''; req.on('data', (c) => { n += c.length; if (n > max) { no(new Error('too big')); req.destroy(); } else b += c; }); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch { no(new Error('bad json')); } }); req.on('error', no); });
 const accountAuthCache = new Map();
@@ -315,6 +316,65 @@ async function readAdminUsers(maxRecords = 2000) {
   }
   return { rows, truncated };
 }
+
+/* ================= Viora Community (community.js) =================
+   Communities, channels, direct messages, friends, notifications and the in-chat Viora AI all live in the
+   existing private B2 store. The browser authenticates with the same bearer token as the rest of the site. */
+async function communityModel(messages, { maxTokens = 700 } = {}) {
+  const key = process.env.NVIDIA_FLASH_KEY || process.env.NVIDIA_API_KEY;
+  if (!key) throw new Error('not_configured');
+  let last = 'The AI provider is unavailable.';
+  const deadline = Date.now() + 35000;
+  for (const model of ASSIST.flash.chain) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), Math.min(18000, remaining));
+    try {
+      const response = await fetch(`${NV}/chat/completions`, {
+        method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages, temperature: 0.4, max_tokens: maxTokens, stream: false }), signal: controller.signal
+      });
+      if (!response.ok) { last = 'The AI provider returned HTTP ' + response.status + '.'; continue; }
+      const raw = (await response.json()).choices?.[0]?.message?.content;
+      const text = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(item => item.text || '').join('') : '';
+      if (text.trim()) return text;
+      last = 'The AI provider returned an empty answer.';
+    } catch (error) { last = controller.signal.aborted ? 'The AI provider timed out.' : 'The AI provider could not complete the request.'; }
+    finally { clearTimeout(timer); }
+  }
+  throw new Error(last);
+}
+/* Chat media is private: the object key and an expiry are signed together, so an <img> tag can load a file without
+   putting the session token in a URL. Community icons and banners stay public. */
+function signCommunityMedia(key) {
+  const exp = Date.now() + 6 * 3600e3;
+  const payload = Buffer.from(String(key)).toString('base64url') + '.' + exp;
+  return payload + '.' + crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
+}
+function verifyCommunityMedia(tokenValue) {
+  const parts = String(tokenValue || '').split('.');
+  if (parts.length !== 3) return '';
+  const [key, exp, sig] = parts;
+  const payload = key + '.' + exp;
+  const good = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
+  try {
+    if (sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return '';
+    if (!(Number(exp) > Date.now())) return '';
+    return Buffer.from(key, 'base64url').toString();
+  } catch { return ''; }
+}
+const community = createCommunityService({
+  b2Ready, getJson, putJson, getObject, putObject, userOf, json, readBody, cors,
+  listUsers: async () => (await readAdminUsers(1500)).rows.map(row => ({ email: row.email, name: row.name || '', picture: row.picture || '' })),
+  getUser: email => getJson(userKey(normEmail(email))),
+  generate: communityModel,
+  searchWeb: (query, mode, signal) => searchWeb(query, mode, signal),
+  signMedia: signCommunityMedia,
+  verifyMedia: verifyCommunityMedia,
+  apiBase: BASE,
+  siteUrl: SITE,
+  audit: (actor, action, target, outcome, details) => writeAdminAudit(actor, action, target, outcome, details, 'community')
+});
 const plannerPending = new Map();
 const plannerWriteQueues = new Map();
 const PLANNER_LIMITS = { projects: 100, tasks: 2500, title: 180, text: 8000, comment: 2000 };
@@ -2653,6 +2713,7 @@ http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') { res.writeHead(204, cors()); return res.end(); }
     if (await siteControl.handlePublic(req, res, u, { ip: proxiedIp(req) })) return;
+    if (u.pathname === '/api/community' || u.pathname.startsWith('/api/community/')) return await community.handle(req, res, u);
     if (u.pathname.startsWith('/api/labs/')) return await handleLabsPublic(req, res, u, { b2Ready, getJson, getObject, cors, json });
     if (u.pathname.startsWith('/api/planner/')) return await handlePlanner(req, res, u);
     if (u.pathname.startsWith('/api/research/') || u.pathname.startsWith('/api/notebooks') || u.pathname.startsWith('/api/documents/')) return await handleDeepResearch(req, res, u);
@@ -3054,3 +3115,4 @@ http.createServer(async (req, res) => {
 
 startStorageResync(); // copies outage-time writes back to the primary every 5 minutes
 backups.startSchedule(); // does nothing unless BACKUP_ENABLED and BACKUP_INTERVAL_HOURS are set
+community.start(); // reminder ticks and SSE heartbeats for Viora Community
