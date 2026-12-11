@@ -3000,6 +3000,28 @@ http.createServer(async (req, res) => {
       }
     }
 
+    if (u.pathname === '/api/logout' && req.method === 'POST') {
+      // A signed token is stateless, so logout bumps the account's session version. That revokes this
+      // token and every other device at once. The browser clears its copy after this call.
+      const user = await userOf(req);
+      if (!user) return json(res, 200, { ok: true });
+      if (!b2Ready()) return json(res, 200, { ok: true });
+      try {
+        const key = userKey(user.email);
+        await withAccountLock(key, async () => {
+          const record = await getJson(key);
+          if (record && (record.sessionVersion || 0) === (user.sv || 0)) {
+            await putJson(key, { ...record, sessionVersion: (record.sessionVersion || 0) + 1 });
+          }
+        });
+        accountAuthCache.delete(user.email);
+        await writeAdminAudit(user.email, 'sessions_revoked', user.email, 'success', { reason: 'logout' });
+      } catch (e) {
+        console.error('logout failed:', e?.message || e);
+      }
+      return json(res, 200, { ok: true });
+    }
+
     if (u.pathname === '/api/verify') {
       // The website sends the session token in the Authorization header so it never appears in a URL.
       // The ?token= form is still accepted so older cached pages and the extension keep working.
