@@ -172,6 +172,33 @@ export function createRewardsService({ getJson, putJson, grantMembership, now = 
     });
   }
 
+  /** Read the balance when the caller already holds this account's lock. */
+  async function balanceLocked(email) {
+    const state = await load(email);
+    return state.points;
+  }
+
+  /** Spend points inside a caller-held lock. The balance can never go below zero. */
+  async function debitLocked(email, amount) {
+    const n = nonNeg(amount);
+    if (!n) throw new RewardError(400, 'invalid_amount', 'The amount must be a positive whole number.');
+    const state = await load(email);
+    if (state.points < n) throw new RewardError(402, 'not_enough_points', `You need ${n} points. You have ${state.points}.`);
+    state.points -= n;
+    await save(state);
+    return state.points;
+  }
+
+  /** Give points back inside a caller-held lock, used when a purchase save fails after the debit. */
+  async function creditLocked(email, amount) {
+    const n = nonNeg(amount);
+    const state = await load(email);
+    if (!n) return state.points;
+    state.points += n;
+    await save(state);
+    return state.points;
+  }
+
   /** Claims the free membership. Safe to repeat: it is applied once, a second claim is refused with 409. */
   async function claim(email, { tz } = {}) {
     return withLock(email, async () => {
@@ -191,5 +218,5 @@ export function createRewardsService({ getJson, putJson, grantMembership, now = 
     });
   }
 
-  return { ready, status, recordActivity, acknowledge, claim, withLock };
+  return { ready, status, recordActivity, acknowledge, claim, withLock, balanceLocked, debitLocked, creditLocked };
 }

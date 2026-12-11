@@ -9,6 +9,7 @@ export const STORAGE_CATEGORIES = Object.freeze([
   { id: 'deleted', label: 'Deletion tombstones', prefix: 'deleted/', purpose: 'Account-deletion records that prevent stale sessions from returning', deletable: false, protectedReason: 'Deletion tombstones are required for account security.' },
   { id: 'credits', label: 'Credit balances and ledger', prefix: 'credits/', purpose: 'Per-account credit balances, reset times, usage ledger and the credit cost configuration', deletable: false, protectedReason: 'Credit balances and their ledger are the billing record and are protected.' },
   { id: 'rewards', label: 'Rewards points and claims', prefix: 'rewards/', purpose: 'Per-account Viora Points, fire streaks and free-membership claim records', deletable: false, protectedReason: 'Rewards claim records stop a free membership being claimed twice, so they are protected.' },
+  { id: 'customize', label: 'Characters and themes', prefix: 'customize/', purpose: 'Per-account owned characters, accessories, themes and equipped choices', deletable: false, protectedReason: 'Purchase records must stay, so a bought item cannot be charged for twice.' },
   { id: 'audit', label: 'Admin audit records', prefix: 'admin/audit/', purpose: 'Administrator activity and destructive-operation audit trail', deletable: false, protectedReason: 'Audit records are retained for accountability.' }
 ]);
 

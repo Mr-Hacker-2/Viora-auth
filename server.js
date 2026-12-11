@@ -31,6 +31,7 @@ import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
 import { createCreditService, CreditError, FEATURE_CATALOG, creditKey, chatCost as creditsChatCost } from './credits.js';
 import { createRewardsService, RewardError, addMonths, validTimeZone, rewardKey } from './rewards.js';
+import { createCustomizeService, CustomizeError, findItem } from './customize.js';
 import { createEngineClient, linuxUserHash } from './linux-client.js';
 import { createLinuxCredits } from './linux-credits.js';
 import { likelyNeedsLinux, runAgent, SYSTEM_PROMPT as LINUX_SYSTEM_PROMPT } from './linux-agent.js';
@@ -240,6 +241,7 @@ async function grantRewardMembership(email, { claimId, months }) {
   });
 }
 const rewards = createRewardsService({ getJson, putJson, grantMembership: grantRewardMembership, ready: b2Ready });
+const customize = createCustomizeService({ getJson, putJson, rewards, ready: b2Ready });
 const rewardTz = (req, u, body) => { const tz = (body && body.tz) || u?.searchParams?.get('tz') || ''; return validTimeZone(tz) ? tz : undefined; };
 /** After a chat answer was delivered (2xx), earn the day's points. Never throws and never delays the answer. */
 function earnRewardsOnDelivery(res, user, body) {
@@ -2847,6 +2849,36 @@ http.createServer(async (req, res) => {
         if (error instanceof RewardError) return json(res, error.status, { error: error.message, code: error.code, ...(error.extra || {}) });
         console.error('[rewards] request failed:', error?.message || error);
         return json(res, 503, { error: 'Your rewards could not be updated right now. Nothing was lost; please try again.' });
+      }
+    }
+
+    // Characters & Themes: the browser sends an item id, never a price or a balance. The server checks both.
+    if (u.pathname === '/api/customize' || u.pathname === '/api/customize/buy' || u.pathname === '/api/customize/equip') {
+      const user = await userOf(req);
+      if (!user) return json(res, 401, { error: 'Please sign in again.' });
+      const email = normEmail(user.email), isRead = u.pathname === '/api/customize';
+      if (isRead ? req.method !== 'GET' : req.method !== 'POST') return json(res, 405, { error: isRead ? 'Your collection can only be read here.' : 'Use POST for this.' });
+      if (limited('customize:' + email, isRead ? 90 : 30)) return json(res, 429, { error: 'Slow down a little, then try again.' });
+      if (!b2Ready()) return json(res, 503, { error: 'Customization needs account storage, which is not configured.' });
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        if (isRead) return json(res, 200, await customize.status(email));
+        let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
+        if (u.pathname.endsWith('/buy')) {
+          const itemId = typeof body.itemId === 'string' ? body.itemId.slice(0, 64) : '';
+          if (!itemId) return json(res, 400, { error: 'Choose an item to buy.' });
+          const item = findItem(itemId);
+          const result = await customize.buy(email, itemId);
+          await writeAdminAudit(email, 'customize_purchased', email, 'success', { itemId, name: item?.name || null, price: item?.price ?? null, rarity: item?.rarity || null });
+          return json(res, 200, result);
+        }
+        const result = await customize.equip(email, { kind: body.kind, itemId: body.itemId ?? null, slot: body.slot ?? null });
+        await writeAdminAudit(email, 'customize_equipped', email, 'success', { kind: body.kind || null, itemId: body.itemId ?? null, slot: body.slot ?? null });
+        return json(res, 200, result);
+      } catch (error) {
+        if (error instanceof CustomizeError) return json(res, error.status, { error: error.message, code: error.code, ...(error.extra || {}) });
+        console.error('[customize] request failed:', error?.message || error);
+        return json(res, 503, { error: 'Your collection could not be updated right now. Nothing was lost; please try again.' });
       }
     }
 
