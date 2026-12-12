@@ -320,7 +320,10 @@ async function readAdminUsers(maxRecords = 2000) {
 /* ================= Viora Community (community.js) =================
    Communities, channels, direct messages, friends, notifications and the in-chat Viora AI all live in the
    existing private B2 store. The browser authenticates with the same bearer token as the rest of the site. */
-async function communityModel(messages, { maxTokens = 700 } = {}) {
+async function communityModel({ messages, maxTokens = 700, persona = false }) {
+  /* Community's AI is Viora Flash: the same key, models and (for chat replies) personality as the Flash chat.
+     `persona` stays off for drafting jobs that must return bare JSON. */
+  if (persona) messages = [{ role: 'system', content: ASSIST.flash.sys + '\n\n' + messages[0].content }, ...messages.slice(1)];
   const key = process.env.NVIDIA_FLASH_KEY || process.env.NVIDIA_API_KEY;
   if (!key) throw new Error('not_configured');
   let last = 'The AI provider is unavailable.';
@@ -332,11 +335,11 @@ async function communityModel(messages, { maxTokens = 700 } = {}) {
     try {
       const response = await fetch(`${NV}/chat/completions`, {
         method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages, temperature: 0.4, max_tokens: maxTokens, stream: false }), signal: controller.signal
+        body: JSON.stringify({ model, messages, temperature: persona ? ASSIST.flash.t : 0.4, max_tokens: maxTokens, stream: false }), signal: controller.signal
       });
       if (!response.ok) { last = 'The AI provider returned HTTP ' + response.status + '.'; continue; }
       const raw = (await response.json()).choices?.[0]?.message?.content;
-      const text = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(item => item.text || '').join('') : '';
+      const text = (typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(item => item.text || '').join('') : '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
       if (text.trim()) return text;
       last = 'The AI provider returned an empty answer.';
     } catch (error) { last = controller.signal.aborted ? 'The AI provider timed out.' : 'The AI provider could not complete the request.'; }
