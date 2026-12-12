@@ -180,3 +180,13 @@ test('a corrupted state object is cleaned instead of crashing', async () => {
   const v = await c.svc.status(E, { tz: NY });
   assert.equal(v.points, 0); assert.equal(v.streak, 0); assert.equal(v.claimed, false);
 });
+
+test('an admin grant adds points without earning a day or starting a streak', async () => {
+  const store = new Map();
+  const rewards = createRewardsService({ getJson: async k => store.get(k) ?? null, putJson: async (k, v) => store.set(k, structuredClone(v)) });
+  assert.equal(await rewards.grant('mia@example.test', 250), 250);
+  assert.equal(await rewards.grant('mia@example.test', 50), 300);
+  await assert.rejects(rewards.grant('mia@example.test', -5), /positive whole number/);
+  const view = await rewards.status('mia@example.test', { tz: 'UTC' });
+  assert.deepEqual([view.points, view.streak, view.daysEarned], [300, 0, 0]);
+});

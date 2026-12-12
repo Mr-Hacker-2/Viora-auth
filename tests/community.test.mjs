@@ -461,3 +461,31 @@ test('reminder parsing understands tomorrow, relative times and times of day', (
   assert.match(atTime.when, /7:00 PM/);
   assert.equal(atTime.text, 'water the plants');
 });
+
+test('replying or reacting marks the chat and its notifications as read', async () => {
+  const h = harness();
+  const svc = createCommunityService(h.deps);
+  const api = async (token, method, path, body) => (await call(svc, h.res, token, method, '/api/community' + path, body)).res;
+  const bob = (await api('bob_token', 'GET', '/bootstrap')).body.me;
+  const alice = (await api('alice_token', 'GET', '/bootstrap')).body.me;
+  const asked = await api('alice_token', 'POST', '/friends/requests', { userId: bob.id });
+  assert.ok(asked.code < 300, JSON.stringify(asked.body));
+  assert.equal((await api('bob_token', 'POST', `/friends/requests/${alice.id}/accept`)).code, 200);
+  const dm = (await api('alice_token', 'POST', '/dms', { memberIds: [bob.id] })).body.conversation;
+  const state = async () => {
+    const body = (await api('bob_token', 'GET', '/bootstrap')).body;
+    return { unread: body.dms.find(d => d.id === dm.id).unread, notes: body.notifications.items.filter(n => !n.read && n.link?.dmId === dm.id).length };
+  };
+  const hello = (await api('alice_token', 'POST', `/dms/${dm.id}/messages`, { content: 'hello' })).body.message;
+  assert.deepEqual(await state(), { unread: 1, notes: 1 });
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal((await api('bob_token', 'POST', `/dms/${dm.id}/messages`, { content: 'hi back' })).code, 201);
+  assert.deepEqual(await state(), { unread: 0, notes: 0 });
+
+  await new Promise(r => setTimeout(r, 5));
+  await api('alice_token', 'POST', `/dms/${dm.id}/messages`, { content: 'still there?' });
+  assert.deepEqual(await state(), { unread: 1, notes: 1 });
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal((await api('bob_token', 'POST', `/messages/${hello.id}/reactions`, { scopeType: 'dm', scopeId: dm.id, emoji: '👍' })).code, 200);
+  assert.deepEqual(await state(), { unread: 0, notes: 0 });
+});

@@ -326,6 +326,34 @@ export function createCommunityService(deps) {
     return item;
   }
 
+  /* Opening or acting in a chat means it has been seen: move the read marker and clear that chat's notifications.
+     Other open tabs hear about it through the "read" event. A failure here never fails the action itself. */
+  async function markScopeRead(me, scopeType, scopeId) {
+    try {
+      const field = scopeType === 'channel' ? 'reads' : 'dmReads';
+      await withLock('user:' + me.id, async () => {
+        const doc = await getUser(me.id);
+        doc[field] = { ...(doc[field] || {}), [scopeId]: iso(now()) };
+        await saveUser(doc);
+      });
+      const key = K.notifications(me.id);
+      const { readIds, unread } = await withLock(key, async () => {
+        const box = await read(key, { items: [] }, 2000);
+        const readIds = [];
+        box.items = (box.items || []).map(item => {
+          if (item.read || (scopeType === 'channel' ? item.link?.channelId : item.link?.dmId) !== scopeId) return item;
+          readIds.push(item.id);
+          return { ...item, read: true };
+        });
+        if (readIds.length) await write(key, box, 2000);
+        return { readIds, unread: box.items.filter(x => !x.read).length };
+      });
+      emit([me.id], 'read', { scopeType, scopeId, readIds, unread });
+    } catch (error) {
+      console.error('[community] could not mark the chat as read:', error?.message || error);
+    }
+  }
+
   /* ---------- communities ---------- */
   async function readIndex() { return read(K.index, { communities: [] }, 8000); }
   async function saveIndex(index) { return write(K.index, index, 8000); }
@@ -998,7 +1026,7 @@ export function createCommunityService(deps) {
       if (!channelAccess(c, ch, meId)) continue;
       const readAt = doc.reads?.[ch.id] || '';
       const box = await read(K.messages(ch.id), { messages: [] }, 4000);
-      out[ch.id] = box.messages.filter(m => (!m.privateTo || m.privateTo === meId) && (!readAt || m.createdAt > readAt)).length;
+      out[ch.id] = box.messages.filter(m => (!m.privateTo || m.privateTo === meId) && m.author?.id !== meId && (!readAt || m.createdAt > readAt)).length;
     }
     return out;
   }
@@ -1022,7 +1050,7 @@ export function createCommunityService(deps) {
       const last = visible.slice(-1)[0];
       const readAt = doc.dmReads?.[id] || '';
       dms.push({ ...(await dmView(conv, me)), last: last ? { content: last.deleted ? 'Message deleted' : clean(last.content, 90), at: last.createdAt, author: last.author?.name || '', ai: !!last.ai } : null,
-        unread: visible.filter(m => !readAt || m.createdAt > readAt).length });
+        unread: visible.filter(m => m.author?.id !== me.id && (!readAt || m.createdAt > readAt)).length });
     }
     dms.sort((a, b) => String(b.last?.at || '').localeCompare(String(a.last?.at || '')));
     const notif = await read(K.notifications(me.id), { items: [] }, 4000);
@@ -1367,10 +1395,14 @@ export function createCommunityService(deps) {
           const page = list.slice(-limit);
           return json(res, 200, { messages: page.map(m => messageView(m, me.id)), channel: channelView(ctx.community, ctx.channel, me.id), hasMore: list.length > page.length });
         }
-        if (method === 'POST' && parts[2] === 'messages') return json(res, 201, { message: await createChannelMessage(me, channelId, body) });
+        if (method === 'POST' && parts[2] === 'messages') {
+          const message = await createChannelMessage(me, channelId, body);
+          await markScopeRead(me, 'channel', channelId);
+          return json(res, 201, { message });
+        }
         if (method === 'POST' && parts[2] === 'read') {
           const ctx = await contextForChannel(me.id, channelId); if (!ctx) return json(res, 404, { error: 'Channel not found.' });
-          const doc = await getUser(me.id); doc.reads = { ...(doc.reads || {}), [channelId]: iso(now()) }; await saveUser(doc);
+          await markScopeRead(me, 'channel', channelId);
           return json(res, 200, { ok: true });
         }
         if (method === 'POST' && parts[2] === 'typing') {
@@ -1385,11 +1417,17 @@ export function createCommunityService(deps) {
         }
       }
       if (parts[0] === 'messages' && parts[1]) {
-        if (method === 'PATCH' && parts.length === 2) return json(res, 200, { message: await updateMessage(me, parts[1], body) });
-        if (method === 'DELETE' && parts.length === 2) return json(res, 200, await deleteMessage(me, parts[1], body));
-        if (method === 'POST' && parts[2] === 'reactions') return json(res, 200, { message: await toggleReaction(me, parts[1], body) });
-        if (method === 'POST' && parts[2] === 'tasks' && parts[3]) return json(res, 200, { message: await toggleTask(me, parts[1], parts[3], body) });
-        if (method === 'POST' && parts[2] === 'vote') return json(res, 200, { message: await vote(me, parts[1], body) });
+        /* Each of these checks access to the chat itself and throws if the person may not act in it. */
+        let result = null;
+        if (method === 'PATCH' && parts.length === 2) result = { message: await updateMessage(me, parts[1], body) };
+        else if (method === 'DELETE' && parts.length === 2) result = await deleteMessage(me, parts[1], body);
+        else if (method === 'POST' && parts[2] === 'reactions') result = { message: await toggleReaction(me, parts[1], body) };
+        else if (method === 'POST' && parts[2] === 'tasks' && parts[3]) result = { message: await toggleTask(me, parts[1], parts[3], body) };
+        else if (method === 'POST' && parts[2] === 'vote') result = { message: await vote(me, parts[1], body) };
+        if (result) {
+          await markScopeRead(me, body.scopeType === 'dm' ? 'dm' : 'channel', clean(body.scopeId, 80));
+          return json(res, 200, result);
+        }
       }
       if (method === 'POST' && path === API + '/dms') return json(res, 201, { conversation: await startDM(me, body) });
       if (parts[0] === 'dms' && parts[1]) {
@@ -1402,8 +1440,12 @@ export function createCommunityService(deps) {
           const page = list.slice(-LIMITS.page);
           return json(res, 200, { messages: page.map(m => messageView(m, me.id)), conversation: await dmView(conv, me.id), hasMore: list.length > page.length });
         }
-        if (method === 'POST' && parts[2] === 'messages') return json(res, 201, { message: await createDMMessage(me, conv.id, body) });
-        if (method === 'POST' && parts[2] === 'read') { const doc = await getUser(me.id); doc.dmReads = { ...(doc.dmReads || {}), [conv.id]: iso(now()) }; await saveUser(doc); return json(res, 200, { ok: true }); }
+        if (method === 'POST' && parts[2] === 'messages') {
+          const message = await createDMMessage(me, conv.id, body);
+          await markScopeRead(me, 'dm', conv.id);
+          return json(res, 201, { message });
+        }
+        if (method === 'POST' && parts[2] === 'read') { await markScopeRead(me, 'dm', conv.id); return json(res, 200, { ok: true }); }
         if (method === 'POST' && parts[2] === 'typing') {
           for (const member of conv.members) if (member.id !== me.id) emit([member.id], 'typing', { scopeType: 'dm', scopeId: conv.id, user: publicUser(me) });
           return json(res, 200, { ok: true });
