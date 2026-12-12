@@ -219,7 +219,7 @@ test('Viora AI reminder is private, saved, and fires through the reminder tick',
   const community = (await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'AI Lab' })).res.body.community;
   const channel = community.channels[0];
   await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/join`);
-  const posted = await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Remind me tomorrow to go to the doctor' });
+  const posted = await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Remind me tomorrow to go to the doctor' });
   ok(posted, 201);
   await svc.drainAI();
 
@@ -248,7 +248,7 @@ test('Viora AI creates a shared checklist and polls can be voted on', async () =
   const community = (await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Project Room' })).res.body.community;
   const channel = community.channels[0];
   await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/join`);
-  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Make a checklist for our science project' });
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Make a checklist for our science project' });
   await svc.drainAI();
   let messages = (await call(svc, h.res, 'bob_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
   const checklist = messages.find(m => m.tasks);
@@ -258,7 +258,7 @@ test('Viora AI creates a shared checklist and polls can be voted on', async () =
   assert.equal(toggled.res.body.message.tasks[0].done, true);
   assert.equal(toggled.res.body.message.tasks[0].doneBy, 'Bob Reed');
 
-  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Help us schedule a meeting this weekend' });
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Help us schedule a meeting this weekend' });
   await svc.drainAI();
   messages = (await call(svc, h.res, 'bob_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
   const poll = messages.find(m => m.poll);
@@ -273,14 +273,14 @@ test('Viora AI researches with sources, answers, and drafts email only with conf
   const svc = createCommunityService(h.deps);
   const community = (await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Research Lab' })).res.body.community;
   const channel = community.channels[0];
-  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Research the best affordable laptops for students' });
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Research the best affordable laptops for students' });
   await svc.drainAI();
   let messages = (await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
   const research = messages.find(m => m.ai && /Sources/.test(m.content));
   assert.ok(research);
   assert.match(research.content, /Laptop guide/);
 
-  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Email my friend about my doctor appointment' });
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Email my friend about my doctor appointment' });
   await svc.drainAI();
   messages = (await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages;
   const email = messages.find(m => m.ai && m.action?.kind === 'email');
@@ -351,7 +351,7 @@ test('a member never receives another member\'s private AI message through react
   const ticket = (await call(svc, h.res, 'bob_token', 'POST', '/api/community/stream-ticket')).res.body.ticket;
   const stream = h.res();
   await svc.handle({ method: 'GET', headers: {}, on() {}, once() {} }, stream, new URL('/api/community/stream?ticket=' + ticket, 'http://localhost'));
-  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Remind me tomorrow to call mom' });
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Remind me tomorrow to call mom' });
   await svc.drainAI();
   const privateMessage = (await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`)).res.body.messages.find(m => m.private);
   assert.equal((await call(svc, h.res, 'alice_token', 'POST', `/api/community/messages/${privateMessage.id}/reactions`, { scopeType: 'channel', scopeId: channel.id, emoji: '💜' })).res.code, 200);
@@ -404,7 +404,7 @@ test('private AI messages cannot be replied to or reacted to by another member',
   const community = (await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Private AI' })).res.body.community;
   const channel = community.channels[0];
   await call(svc, h.res, 'bob_token', 'POST', `/api/community/communities/${community.id}/join`);
-  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Remind me tomorrow to call mom' });
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Remind me tomorrow to call mom' });
   await svc.drainAI();
   const aliceBox = await call(svc, h.res, 'alice_token', 'GET', `/api/community/channels/${channel.id}/messages`);
   const privateMessage = aliceBox.res.body.messages.find(m => m.private);
@@ -439,7 +439,7 @@ test('a completed reminder never fires', async () => {
   const svc = createCommunityService(h.deps);
   const community = (await call(svc, h.res, 'alice_token', 'POST', '/api/community/communities', { name: 'Reminder Room' })).res.body.community;
   const channel = community.channels[0];
-  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '/Viora Remind me in 1 minute to stretch' });
+  await call(svc, h.res, 'alice_token', 'POST', `/api/community/channels/${channel.id}/messages`, { content: '@Viora Remind me in 1 minute to stretch' });
   await svc.drainAI();
   const reminders = (await call(svc, h.res, 'alice_token', 'GET', '/api/community/reminders')).res.body.reminders;
   assert.equal(reminders.length, 1);
@@ -488,4 +488,24 @@ test('replying or reacting marks the chat and its notifications as read', async 
   await new Promise(r => setTimeout(r, 5));
   assert.equal((await api('bob_token', 'POST', `/messages/${hello.id}/reactions`, { scopeType: 'dm', scopeId: dm.id, emoji: '👍' })).code, 200);
   assert.deepEqual(await state(), { unread: 0, notes: 0 });
+});
+
+test('@viora answers in a thread under the question, and /viora no longer summons it', async () => {
+  const h = harness();
+  const svc = createCommunityService(h.deps);
+  const api = async (method, path, body) => (await call(svc, h.res, 'alice_token', method, '/api/community' + path, body)).res;
+  const channel = (await api('POST', '/communities', { name: 'Makers', visibility: 'public' })).body.community.channels[0];
+  const send = async (content, threadId) => (await api('POST', `/channels/${channel.id}/messages`, { content, threadId })).body.message;
+  const list = async () => (await api('GET', `/channels/${channel.id}/messages`)).body.messages;
+  await send('/viora hello');
+  await svc.drainAI();
+  assert.equal((await list()).filter(m => m.ai).length, 0);
+  const root = await send('@Viora what is a relay?');
+  await svc.drainAI();
+  const follow = await send('@Viora and a transistor?', root.id);
+  await svc.drainAI();
+  assert.equal(follow.threadId, root.id);
+  const replies = (await list()).filter(m => m.threadId === root.id);
+  assert.deepEqual(replies.map(m => m.ai), [true, false, true]);
+  assert.equal((await send('stray', 'not-a-message')).threadId, '');
 });
