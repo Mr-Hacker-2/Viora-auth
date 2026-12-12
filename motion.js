@@ -243,7 +243,7 @@ export function createMotionService({
   const sleepUntil = async (job, wait, deadline) => { await sleep(Math.min(wait, Math.max(0, deadline - Date.now())), job.ctl.signal); if (Date.now() >= deadline) throw new MotionError('timeout', 'timeout'); };
 
   /* NVIDIA Cosmos3 Nano. A 200 holds the video; a 202 is polled at the NVCF status URL. */
-  async function runNvidia(job, conf, { deadline, signal }) {
+  async function runNvidia(job, conf, { deadline, signal, attempt }) {
     const c = conf.providers.nvidia;
     const auth = { Authorization: `Bearer ${c.key}`, Accept: 'application/json' };
     const payload = JSON.stringify({
@@ -255,13 +255,15 @@ export function createMotionService({
     while (res.status === 202) {
       const reqId = String(res.headers['nvcf-reqid'] || job.reqId || '');
       if (!/^[A-Za-z0-9-]{8,64}$/.test(reqId)) throw new MotionError('provider_error', 'The video service did not return a job id, so the result cannot be fetched.', { status: 502 });
+      if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
       job.reqId = reqId;
       await sleepUntil(job, wait, deadline);
+      if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
       wait = Math.min(Math.round(wait * 1.4), 15000);
       res = await requestImpl(c.statusUrl.replace(/\/?$/, '/') + reqId, { method: 'GET', headers: auth, signal: signal(), allowHttp });
     }
     if (res.status !== 200) throw failWith(res, 'NVIDIA');
-    job.stage = 'finalizing';
+    if (attemptLive(job, attempt)) job.stage = 'finalizing';
     const type = String(res.headers['content-type'] || '').toLowerCase();
     let video = null;
     if (type.startsWith('video/') || looksLikeMp4(res.body)) video = res.body;
@@ -272,11 +274,12 @@ export function createMotionService({
       else if (data && typeof (data.video_url ?? data.url) === 'string') video = await download(String(data.video_url ?? data.url), job, NVIDIA_HOSTS);
     }
     if (!video || !looksLikeMp4(video)) { log.error?.('motion: NVIDIA returned an unreadable result', res.status, type); throw unreadable('NVIDIA'); }
+    if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
     return { video };
   }
 
   /* fal.ai queue API (Wan image-to-video by default): POST queue.fal.run/<model> -> { request_id, status_url, response_url, cancel_url }; poll status_url until COMPLETED; GET response_url. */
-  async function runFal(job, conf, { deadline, signal }) {
+  async function runFal(job, conf, { deadline, signal, attempt }) {
     const c = conf.providers.fal, o = job.options;
     const auth = { Authorization: `Key ${c.key}`, Accept: 'application/json' };
     const frames = Math.max(81, Math.min(100, o.seconds * 16 + 1)); // Wan on fal makes 81-100 frames at 16 fps, so the shortest clip is about 5 seconds
@@ -286,28 +289,31 @@ export function createMotionService({
     const sub = parseJson(res.body) || {};
     const statusUrl = under(sub.status_url, c.base), responseUrl = under(sub.response_url, c.base), cancelUrl = under(sub.cancel_url, c.base);
     if (!statusUrl || !responseUrl || !/^[A-Za-z0-9-]{8,64}$/.test(String(sub.request_id || ''))) throw new MotionError('provider_error', 'The video service did not return a job id, so the result cannot be fetched.', { status: 502 });
+    if (cancelUrl) setCancel(job, attempt, () => requestImpl(cancelUrl, { method: 'PUT', headers: auth, signal: AbortSignal.timeout(10000), allowHttp }));
+    if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
     job.reqId = String(sub.request_id);
-    if (cancelUrl) job.cancelRemote = () => requestImpl(cancelUrl, { method: 'PUT', headers: auth, signal: AbortSignal.timeout(10000), allowHttp });
     let wait = conf.pollMs;
     for (;;) {
       await sleepUntil(job, wait, deadline); wait = Math.min(Math.round(wait * 1.4), 15000);
+      if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
       const st = await requestImpl(statusUrl, { method: 'GET', headers: auth, signal: signal(), allowHttp });
       if (st.status >= 400) throw failWith(st, 'fal.ai');
       const state = String(parseJson(st.body)?.status || '').toUpperCase();
       if (state === 'COMPLETED') break;
       if (state && state !== 'IN_QUEUE' && state !== 'IN_PROGRESS') throw new MotionError('provider_error', 'The video service had a problem and no video was produced. Try again in a moment.', { status: 502 });
     }
-    job.stage = 'finalizing';
+    if (attemptLive(job, attempt)) job.stage = 'finalizing';
     const out = await requestImpl(responseUrl, { method: 'GET', headers: auth, signal: signal(), allowHttp }); // a failed request answers here with its error status
     if (out.status !== 200) throw failWith(out, 'fal.ai');
     const data = parseJson(out.body);
     const video = await download(data?.video?.url ?? data?.video_url ?? '', job, FAL_HOSTS);
     if (!video || !looksLikeMp4(video)) { log.error?.('motion: fal.ai returned an unreadable result'); throw unreadable('fal.ai'); }
+    if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
     return { video, seconds: Math.round(frames / 16) };
   }
 
   /* Replicate: POST /v1/models/<owner>/<name>/predictions -> poll urls.get until succeeded; the output is a file URL. */
-  async function runReplicate(job, conf, { deadline, signal }) {
+  async function runReplicate(job, conf, { deadline, signal, attempt }) {
     const c = conf.providers.replicate, o = job.options;
     const auth = { Authorization: `Bearer ${c.key}`, Accept: 'application/json' };
     const body = JSON.stringify({ input: { image: dataUri(job), prompt: job.prompt, duration: 5, resolution: `${o.quality}p` } }); // Wan 2.5 offers 5 or 10 seconds; 5 keeps the cost down
@@ -316,8 +322,9 @@ export function createMotionService({
     let pred = parseJson(res.body) || {};
     const getUrl = under(pred.urls?.get, c.base), cancelUrl = under(pred.urls?.cancel, c.base);
     if (!getUrl || !/^[A-Za-z0-9]{8,64}$/.test(String(pred.id || ''))) throw new MotionError('provider_error', 'The video service did not return a job id, so the result cannot be fetched.', { status: 502 });
+    if (cancelUrl) setCancel(job, attempt, () => requestImpl(cancelUrl, { method: 'POST', headers: auth, signal: AbortSignal.timeout(10000), allowHttp }));
+    if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
     job.reqId = String(pred.id);
-    if (cancelUrl) job.cancelRemote = () => requestImpl(cancelUrl, { method: 'POST', headers: auth, signal: AbortSignal.timeout(10000), allowHttp });
     let wait = conf.pollMs;
     while (pred.status !== 'succeeded') {
       if (pred.status === 'failed' || pred.status === 'canceled') {
@@ -327,14 +334,16 @@ export function createMotionService({
         throw new MotionError('provider_error', 'The video service had a problem and no video was produced. Try again in a moment.', { status: 502 });
       }
       await sleepUntil(job, wait, deadline); wait = Math.min(Math.round(wait * 1.4), 15000);
+      if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
       const st = await requestImpl(getUrl, { method: 'GET', headers: auth, signal: signal(), allowHttp });
       if (st.status >= 400) throw failWith(st, 'Replicate');
       pred = parseJson(st.body) || {};
     }
-    job.stage = 'finalizing';
+    if (attemptLive(job, attempt)) job.stage = 'finalizing';
     const out = pred.output, link = typeof out === 'string' ? out : Array.isArray(out) ? out[0] : out?.url;
     const video = await download(link, job, REPLICATE_HOSTS);
     if (!video || !looksLikeMp4(video)) { log.error?.('motion: Replicate returned an unreadable result'); throw unreadable('Replicate'); }
+    if (!attemptLive(job, attempt)) throw new MotionError('timeout', 'timeout');
     return { video, seconds: 5 };
   }
   const RUNNERS = { nvidia: runNvidia, fal: runFal, replicate: runReplicate };
@@ -355,7 +364,21 @@ export function createMotionService({
     for (const id of conf.configured) (down.get(id)?.until > now ? cooling : ready).push(id);
     return [...ready, ...cooling];
   }
-  const stopRemote = job => { const stop = job.cancelRemote; job.cancelRemote = null; if (stop) void Promise.resolve().then(stop).catch(() => {}); };
+  const stopRemote = attempt => { const stop = attempt?.cancel; if (attempt) attempt.cancel = null; if (stop) void Promise.resolve().then(stop).catch(() => {}); };
+  const attemptLive = (job, attempt) => !attempt.stale && job.attempt === attempt;
+  /* A cancel link that arrives after the deadline is used at once; a late provider can never bill an abandoned job. */
+  const setCancel = (job, attempt, cancel) => {
+    if (attemptLive(job, attempt)) { attempt.cancel = cancel; return; }
+    void Promise.resolve().then(cancel).catch(() => {});
+    throw new MotionError('timeout', 'timeout');
+  };
+
+  /* A provider must never hold a job open past its deadline, even if a stalled socket ignores the abort signal. */
+  const withDeadline = (work, deadline, attempt) => {
+    let timer;
+    const guard = new Promise((_, reject) => { timer = setTimeout(() => { attempt.stale = true; reject(new MotionError('timeout', 'timeout')); }, Math.max(0, deadline - Date.now())); timer.unref?.(); });
+    return Promise.race([work, guard]).finally(() => clearTimeout(timer));
+  };
 
   async function execute(job, conf) {
     job.status = 'running'; job.startedAt = Date.now(); job.updatedAt = job.startedAt;
@@ -366,9 +389,12 @@ export function createMotionService({
         const id = chain[i], last = i === chain.length - 1;
         const deadline = last ? overall : Math.min(overall, Date.now() + conf.providerTimeoutMs);
         const signal = () => AbortSignal.any([job.ctl.signal, AbortSignal.timeout(Math.max(1000, deadline - Date.now()))]);
-        job.provider = providerInfo(id); job.stage = 'generating'; job.reqId = ''; job.cancelRemote = null; job.updatedAt = Date.now();
+        stopRemote(job.attempt);
+        const attempt = { stale: false, cancel: null };
+        job.attempt = attempt;
+        job.provider = providerInfo(id); job.stage = 'generating'; job.reqId = ''; job.updatedAt = Date.now();
         try {
-          const out = await RUNNERS[id](job, conf, { deadline, signal });
+          const out = await withDeadline(RUNNERS[id](job, conf, { deadline, signal, attempt }), deadline, attempt);
           job.video = out.video; if (out.seconds) job.options = { ...job.options, seconds: out.seconds };
           job.attempts.push({ provider: id, ok: true }); down.delete(id);
           job.status = 'done'; job.stage = 'done';
@@ -381,7 +407,7 @@ export function createMotionService({
             error = timedOut ? new MotionError('timeout', 'timeout') : new MotionError('provider_error', 'The video service could not be reached. Try again in a moment.', { status: 502 });
             if (!timedOut) log.error?.(`motion: request to ${id} failed`, raw?.code || raw?.name || 'error');
           }
-          stopRemote(job);
+          stopRemote(attempt);
           job.attempts.push({ provider: id, ok: false, code: error.code });
           if (UNHEALTHY_CODES.has(error.code)) down.set(id, { until: Date.now() + conf.providerCooldownMs, code: error.code });
           if (last || !FALLBACK_CODES.has(error.code) || Date.now() >= overall - 5000) throw error;
@@ -390,12 +416,13 @@ export function createMotionService({
       }
     } catch (raw) {
       let error = raw;
-      if (job.cancelled) { stopRemote(job); error = new MotionError('cancelled', 'Generation was cancelled.', { status: 499, refund: false }); }
+      if (job.cancelled) { stopRemote(job.attempt); error = new MotionError('cancelled', 'Generation was cancelled.', { status: 499, refund: false }); }
       else if (!(raw instanceof MotionError)) error = new MotionError('provider_error', 'The video service could not be reached. Try again in a moment.', { status: 502 });
       if (error.code === 'timeout') error = new MotionError('timeout', `Generation took longer than ${Math.round(conf.timeoutMs / 60e3)} minutes and was stopped. Try a shorter clip at 480p.`, { status: 504 });
       job.status = job.cancelled ? 'cancelled' : 'failed'; job.stage = job.status; job.error = { code: error.code, message: error.message };
       if (error.refund) { bump(job.owner, -1); void Promise.resolve(refundCredits(job.user, job.charge)).catch(() => {}); }
     } finally {
+      stopRemote(job.attempt); job.attempt = null;
       job.image = null; job.finishedAt = Date.now(); job.updatedAt = job.finishedAt;
       if (job.status !== 'done') job.video = null;
       sweep();
@@ -431,7 +458,7 @@ export function createMotionService({
     lastSubmit.set(user.email, Date.now()); bump(user.email, 1);
     const now = Date.now();
     const job = { id: crypto.randomBytes(12).toString('hex'), owner: user.email, user, status: 'queued', stage: 'queued', createdAt: now, startedAt: now, updatedAt: now, finishedAt: 0,
-      timeoutMs: conf.timeoutMs, prompt, image, options, charged: charge.charged || 0, charge, ctl: new AbortController(), cancelled: false, reqId: '', video: null, error: null, provider: null, attempts: [], cancelRemote: null };
+      timeoutMs: conf.timeoutMs, prompt, image, options, charged: charge.charged || 0, charge, ctl: new AbortController(), cancelled: false, reqId: '', video: null, error: null, provider: null, attempts: [], attempt: null };
     jobs.set(job.id, job);
     void execute(job, conf);
     return job;

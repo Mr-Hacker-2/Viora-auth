@@ -70,5 +70,7 @@ test('password change, sign-out-others and recovery over HTTP', async () => {
     assert.equal((await get(token)).status, 401);
     const back = await post('/api/auth/login', { email: 'a@example.test', password: 'third password' });
     assert.equal((await get(back.data.token)).data.remaining, 9);
+    assert.equal((await post('/api/logout', {}, back.data.token)).status, 200);
+    assert.equal((await get(back.data.token)).status, 401, 'logout revokes the signed token');
   } finally { child.kill(); b2.close(); }
 });

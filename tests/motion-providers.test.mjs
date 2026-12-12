@@ -121,6 +121,36 @@ test('the last provider gets all the remaining time and a total timeout is a cle
   assert.equal(job.status, 'failed'); assert.equal(job.error.code, 'timeout'); assert.match(job.error.message, /longer than/); assert.equal(h.used(), 0);
 });
 
+test('an answer that arrives after the deadline cannot revive a failed job or leave a remote job running', async () => {
+  const q = 'https://queue.fal.run/fal-ai/wan-i2v';
+  let cancelled = 0;
+  const h = harness({ MOTION_PROVIDERS: 'fal', MOTION_TIMEOUT_MS: '1000' }, [async rec => {
+    if (rec.method === 'POST' && rec.url === q) {
+      await new Promise(r => setTimeout(r, 1400));
+      return res(200, { request_id: 'req-late-1234', status_url: `${q}/requests/req-late-1234/status`, response_url: `${q}/requests/req-late-1234`, cancel_url: `${q}/requests/req-late-1234/cancel` });
+    }
+    if (rec.url === `${q}/requests/req-late-1234/cancel`) { cancelled++; return res(200, {}); }
+    return null;
+  }]);
+  const job = await h.run();
+  assert.equal(job.status, 'failed'); assert.equal(job.error.code, 'timeout'); assert.equal(job.stage, 'failed');
+  await new Promise(r => setTimeout(r, 700));
+  assert.equal(cancelled, 1, 'the remote job created after the deadline is cancelled once');
+  assert.equal(job.stage, 'failed', 'a late answer never writes to the finished job'); assert.equal(job.status, 'failed');
+});
+
+test('a provider that never answers after its deadline stays out of the failed job', async () => {
+  const h = harness({ MOTION_PROVIDERS: 'nvidia', MOTION_TIMEOUT_MS: '1000' }, [async rec => {
+    if (!nvAt(rec)) return null;
+    await new Promise(r => setTimeout(r, 1400));
+    return res(202, {}, { 'NVCF-REQID': 'a1b2c3d4-0000-4000-8000-123456789abc' });
+  }]);
+  const job = await h.run();
+  assert.equal(job.status, 'failed'); assert.equal(job.error.code, 'timeout'); assert.equal(job.stage, 'failed');
+  await new Promise(r => setTimeout(r, 700));
+  assert.equal(job.stage, 'failed', 'late provider writes are fenced out');
+});
+
 test('a provider that just failed is tried last for a while, then trusted again; admins can see the state', async () => {
   let nvUp = false;
   const h = harness({ MOTION_PROVIDER_COOLDOWN_MS: '400' }, [rec => nvAt(rec) ? (nvUp ? nvOk() : res(503)) : null, falRoutes()], { isAdmin: u => u.email === 'boss@example.test' });
