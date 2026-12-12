@@ -1,0 +1,50 @@
+name: Sync Community AI Auth
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Bundle URL
+        required: true
+      sha:
+        description: SHA-256
+        required: true
+      message:
+        description: Commit message
+        required: true
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Apply verified bundle
+        shell: bash
+        run: |
+          curl -fsSL "${{ inputs.url }}" -o /tmp/sync.tgz
+          echo "${{ inputs.sha }}  /tmp/sync.tgz" | sha256sum -c -
+          mkdir -p /tmp/sync
+          tar -xzf /tmp/sync.tgz -C /tmp/sync
+          cp -a /tmp/sync/. .
+      - name: Commit to main
+        shell: bash
+        run: |
+          git config user.name "Viora Sync"
+          git config user.email "sync@viora.local"
+          git add community.js tests/community.test.mjs
+          if git diff --cached --quiet; then echo "No changes to commit"; else
+            git commit -m "${{ inputs.message }}"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+      - name: Remove temporary workflow
+        if: always()
+        shell: bash
+        run: |
+          git rm -f .github/workflows/sync-community-ai-auth.yml
+          git commit -m "Remove temporary sync workflow"
+          git pull --rebase origin main
+          git push origin HEAD:main
