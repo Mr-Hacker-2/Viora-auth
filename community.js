@@ -102,6 +102,8 @@ export function createCommunityService(deps) {
     generate, searchWeb, signMedia, verifyMedia, sendEmail, audit
   } = deps;
   const siteUrl = String(deps.siteUrl || '').replace(/\/$/, '');
+  /* Lets Rewards count a Community post. Never delays or fails the message. */
+  const posted = me => { if (deps.onPost && me.email) Promise.resolve(deps.onPost(me.email)).catch(() => {}); };
   const mediaBase = String(deps.apiBase || '').replace(/\/$/, '');
   const now = deps.now || (() => Date.now());
   const newId = deps.newId || (() => crypto.randomUUID());
@@ -542,6 +544,7 @@ export function createCommunityService(deps) {
     const threadId = await threadOf('channel', channelId, body.threadId, me.id);
     if (threadId) message.threadId = threadId;
     await addMessageToScope('channel', channelId, message);
+    posted(me);
     const recipients = await recipientsForChannel(c, channel);
     emit(recipients, 'message', { message: messageView(message, me.id), channelId, communityId: c.id });
     for (const id of recipients) if (id !== me.id) emit([id], 'unread', { scopeType: 'channel', scopeId: channelId, delta: 1 });
@@ -625,6 +628,7 @@ export function createCommunityService(deps) {
     const threadId = await threadOf('dm', conversationId, body.threadId, me.id);
     if (threadId) message.threadId = threadId;
     await addMessageToScope('dm', conversationId, message);
+    posted(me);
     for (const member of conv.members) emit([member.id], 'message', { message: messageView(message, member.id), conversationId });
     for (const member of conv.members) {
       if (member.id === me.id) continue;

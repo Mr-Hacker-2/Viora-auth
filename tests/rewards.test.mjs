@@ -35,7 +35,10 @@ test('a new account starts at zero', async () => {
   const c = setup(); const v = await c.svc.status(E, { tz: NY });
   assert.equal(v.points, 0); assert.equal(v.streak, 0); assert.equal(v.longestStreak, 0); assert.equal(v.earnedToday, false);
   assert.equal(v.remaining, GOAL_POINTS); assert.equal(v.canClaim, false); assert.equal(v.claimed, false);
-  assert.equal(c.store.size, 0, 'reading never writes');
+  assert.equal(v.referral.count, 0); assert.equal(c.raw(E).points, 0, 'the first read only saves the invite code');
+  const writes = JSON.stringify([...c.store]);
+  await c.svc.status(E, { tz: NY });
+  assert.equal(JSON.stringify([...c.store]), writes, 'reading again never writes');
 });
 
 test('using Viora earns 10 points once per local day, however often it is used', async () => {
@@ -127,7 +130,7 @@ test('the notice is cleared by acknowledging and acknowledging changes no points
 
 test('progress, points left and the unlock at exactly 10,000', async () => {
   const c = setup({ start: '2026-12-10T15:00:00Z' });
-  seed(c, { points: 9980, streak: 5, longestStreak: 5, lastDay: '2026-12-09', daysEarned: 998, tz: NY });
+  seed(c, { points: 9980, streak: 5, longestStreak: 9, lastDay: '2026-12-09', daysEarned: 998, tz: NY, once: ['streak7'] });
   let v = await c.svc.status(E, { tz: NY });
   assert.equal(v.remaining, 20); assert.equal(v.canClaim, false); assert.ok(Math.abs(v.progress - 0.998) < 1e-9);
   await assert.rejects(c.svc.claim(E, { tz: NY }), e => e instanceof RewardError && e.status === 403 && e.code === 'not_enough_points');
@@ -189,4 +192,41 @@ test('an admin grant adds points without earning a day or starting a streak', as
   await assert.rejects(rewards.grant('mia@example.test', -5), /positive whole number/);
   const view = await rewards.status('mia@example.test', { tz: 'UTC' });
   assert.deepEqual([view.points, view.streak, view.daysEarned], [300, 0, 0]);
+});
+
+test('daily missions pay once a day from events the server saw, and reset the next day', async () => {
+  const c = setup();
+  for (let i = 0; i < 5; i++) await c.svc.recordActivity(E, { tz: NY, event: 'chat' });
+  let v = await c.svc.status(E, { tz: NY });
+  assert.equal(v.points, DAILY_POINTS + 5, 'the three-question mission pays once');
+  await c.svc.recordEvent(E, 'community', { tz: NY }); await c.svc.recordEvent(E, 'community', { tz: NY });
+  v = await c.svc.status(E, { tz: NY });
+  assert.equal(v.points, DAILY_POINTS + 10); assert.equal(v.missions.find(m => m.id === 'community').done, true);
+  c.plus(864e5);
+  v = await c.svc.status(E, { tz: NY });
+  assert.deepEqual(v.missions.filter(m => m.kind === 'daily').map(m => [m.done, m.progress]), [[false, 0], [false, 0], [false, 0]]);
+});
+
+test('an invite link pays both people once, never yourself, and stops at the cap', async () => {
+  const c = setup();
+  const { referral } = await c.svc.status(E, { tz: NY });
+  assert.equal((await c.svc.applyReferral(E, referral.code)).applied, false, 'no self-referral');
+  assert.equal((await c.svc.applyReferral('b@example.test', 'ffffffffff')).applied, false, 'unknown code');
+  assert.equal((await c.svc.applyReferral('b@example.test', referral.code)).applied, true);
+  assert.equal((await c.svc.applyReferral('b@example.test', referral.code)).applied, false, 'only once per friend');
+  assert.equal(c.raw('b@example.test').points, 20); assert.equal(c.raw(E).points, 20);
+  await c.svc.saveConfig({ referralCap: 1 });
+  await c.svc.applyReferral('d@example.test', referral.code);
+  assert.equal(c.raw(E).points, 20, 'the inviter stops earning at the cap'); assert.equal(c.raw('d@example.test').points, 20);
+});
+
+test('an admin can add and remove points, never below zero, and change mission values', async () => {
+  const c = setup();
+  assert.equal(await c.svc.adjust(E, 100, 'gift'), 100);
+  assert.equal(await c.svc.adjust(E, -500, 'fix'), 0);
+  await assert.rejects(c.svc.adjust(E, 0), RewardError);
+  await c.svc.saveConfig({ missions: { ask3: { points: 7, on: true }, search: { points: 5, on: false } } });
+  for (let i = 0; i < 3; i++) await c.svc.recordActivity(E, { tz: NY, event: 'chat' });
+  const v = await c.svc.inspect(E);
+  assert.equal(v.points, DAILY_POINTS + 7); assert.equal(v.missions.some(m => m.id === 'search'), false);
 });

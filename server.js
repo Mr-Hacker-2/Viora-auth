@@ -30,7 +30,7 @@ import { createStorageAdmin } from './admin-storage.js';
 import { createBackupService } from './backup.js';
 import { createStorageTester } from './storage-test.js';
 import { createCreditService, CreditError, FEATURE_CATALOG, creditKey, chatCost as creditsChatCost } from './credits.js';
-import { createRewardsService, RewardError, addMonths, validTimeZone, rewardKey } from './rewards.js';
+import { createRewardsService, MISSIONS, RewardError, addMonths, validTimeZone, rewardKey } from './rewards.js';
 import { createCustomizeService, CustomizeError, findItem } from './customize.js';
 import { createEngineClient, linuxUserHash } from './linux-client.js';
 import { createLinuxCredits } from './linux-credits.js';
@@ -241,7 +241,20 @@ async function grantRewardMembership(email, { claimId, months }) {
     return { until: premium.until || null, already: false };
   });
 }
-const rewards = createRewardsService({ getJson, putJson, grantMembership: grantRewardMembership, ready: b2Ready });
+/* What one-time missions are checked against: the stored account, never anything the browser says. */
+async function missionFacts(email) {
+  const record = await getJson(userKey(normEmail(email)));
+  return { profile: record?.onboarded === true, passkey: Array.isArray(record?.passkeys) && record.passkeys.length > 0 };
+}
+/** Pays an invite link for a brand-new account. Never blocks or fails a sign-up. */
+async function rewardReferral(email, code) {
+  if (!code || !b2Ready()) return;
+  try {
+    const out = await rewards.applyReferral(normEmail(email), String(code));
+    if (out.applied) await writeAdminAudit('viora-rewards', 'referral_rewarded', normEmail(email), 'success');
+  } catch (error) { console.error('[rewards] referral failed:', error?.message || error); }
+}
+const rewards = createRewardsService({ getJson, putJson, grantMembership: grantRewardMembership, ready: b2Ready, facts: missionFacts });
 const customize = createCustomizeService({ getJson, putJson, rewards, ready: b2Ready });
 const rewardTz = (req, u, body) => { const tz = (body && body.tz) || u?.searchParams?.get('tz') || ''; return validTimeZone(tz) ? tz : undefined; };
 /** After a chat answer was delivered (2xx), earn the day's points. Never throws and never delays the answer. */
@@ -254,7 +267,8 @@ function earnRewardsOnDelivery(res, user, body) {
       /* Short internal helper calls (automatic chat titles) are not "using Viora"; only real answers earn. */
       const config = await credits.getConfig().catch(() => null);
       if (config && creditsChatCost(body, config).feature === 'utility') return;
-      await rewards.recordActivity(normEmail(user.email), { tz: validTimeZone(body?.tz) ? body.tz : undefined });
+      await rewards.recordActivity(normEmail(user.email), { tz: validTimeZone(body?.tz) ? body.tz : undefined, event: 'chat' });
+      if (body?.assistant === 'search') await rewards.recordEvent(normEmail(user.email), 'search', { tz: validTimeZone(body?.tz) ? body.tz : undefined });
     })().catch(error => console.error('[rewards] could not record activity:', error?.message || error));
   });
 }
@@ -371,6 +385,7 @@ const community = createCommunityService({
   listUsers: async () => (await readAdminUsers(1500)).rows.map(row => ({ email: row.email, name: row.name || '', picture: row.picture || '' })),
   getUser: email => getJson(userKey(normEmail(email))),
   generate: communityModel,
+  onPost: email => (b2Ready() ? rewards.recordEvent(normEmail(email), 'community') : null),
   searchWeb: (query, mode, signal) => searchWeb(query, mode, signal),
   signMedia: signCommunityMedia,
   verifyMedia: verifyCommunityMedia,
@@ -406,6 +421,7 @@ async function findAccountAuditKeys(email) {
 async function deleteAccountStorageVersions(email, digest) {
   const auditKeys = await findAccountAuditKeys(email);
   const passkeys = (await getJson(userKey(email)))?.passkeys || [];
+  const refCode = (await getJson(rewardKey(email)))?.refCode || '';
   const targets = [
     // Pointers go before the record that lists them, so a retried deletion can still find them.
     ...passkeys.map(p => ({ prefix: passkeyIndexKey(p.id), exact: true })),
@@ -413,6 +429,7 @@ async function deleteAccountStorageVersions(email, digest) {
     { prefix: plannerKey(email), exact: true },
     { prefix: creditKey(email), exact: true },
     { prefix: rewardKey(email), exact: true },
+    ...(refCode ? [{ prefix: 'rewards/ref/' + refCode + '.json', exact: true }] : []),
     // Lookup data from the removed Personal Intelligence feature may still exist for older accounts; keep purging it on deletion.
     { prefix: `intel/${digest}.json`, exact: true },
     { prefix: `intel/${digest}.jobs.json`, exact: true },
@@ -1018,6 +1035,7 @@ async function handlePasswordAuth(req, res, mode) {
     const old = await getJson(key);
     const deletionDigest = crypto.createHash('sha256').update(email).digest('hex');
     const tombstone = await getJson(`deleted/${deletionDigest}.json`);
+    const returning = !!tombstone; // a deleted account signing up again never earns a referral twice
     if (tombstone) {
       if (mode !== 'signup' || tombstone.deletionComplete !== true) return json(res, 409, { error: 'This account was deleted. Complete a fresh sign-up after deletion has finished.' });
       await clearCompletedDeletionForSignup(email);
@@ -1034,6 +1052,7 @@ async function handlePasswordAuth(req, res, mode) {
       };
       await putJson(key, rec);
       await writeAdminAudit(email, 'signup_password', email, 'success');
+      if (!returning) await rewardReferral(email, body.ref);
       return json(res, 200, { token: sign({ email, name, picture: '', accountId: rec.accountId, at: Date.now(), exp: Date.now() + 30 * 864e5 }), email, name, picture: '' });
     }
     if (typeof password !== 'string' || !password || password.length > PASSWORD_MAX) return json(res, 400, { error: 'Enter your password.' });
@@ -1491,6 +1510,40 @@ async function handleAdmin(req, res, u) {
       return json(res, 503, { error: 'The points could not be saved.' });
     }
   }
+  if (path === '/api/admin/rewards/config') {
+    if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+    try {
+      if (req.method === 'GET') return json(res, 200, { config: await rewards.getConfig({ fresh: true }), missions: MISSIONS });
+      if (req.method !== 'POST') return json(res, 405, { error: 'Use GET or POST.' });
+      let body; try { body = await readBody(req, 4000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
+      const config = await rewards.saveConfig(body);
+      await writeAdminAudit(actor, 'rewards_config_changed', 'rewards', 'success', { referralPoints: config.referralPoints, referralCap: config.referralCap });
+      return json(res, 200, { ok: true, config });
+    } catch { return json(res, 503, { error: 'The points settings could not be read or saved.' }); }
+  }
+  if (path === '/api/admin/rewards/user' || path === '/api/admin/rewards/adjust') {
+    if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+    const adjusting = path.endsWith('adjust');
+    if (req.method !== (adjusting ? 'POST' : 'GET')) return json(res, 405, { error: 'Method not allowed.' });
+    let body = {};
+    if (adjusting) { try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); } }
+    const email = normEmail(adjusting ? body.email : u.searchParams.get('email'));
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json(res, 400, { error: 'Enter a valid email address.' });
+    const amount = body.amount;
+    if (adjusting && (!Number.isInteger(amount) || !amount || Math.abs(amount) > 1e6)) return json(res, 400, { error: 'Points must be a whole number within 1,000,000, and not zero.' });
+    try {
+      if (!await getJson(userKey(email))) return json(res, 404, { error: 'No account uses that email.' });
+      if (adjusting) {
+        const reason = String(body.reason || '').trim().slice(0, 120);
+        const points = await rewards.adjust(email, amount, reason);
+        await writeAdminAudit(actor, amount > 0 ? 'points_granted' : 'points_removed', email, 'success', { amount, balance: points, reason });
+      }
+      return json(res, 200, { ok: true, email, rewards: await rewards.inspect(email) });
+    } catch (error) {
+      console.error('[rewards] admin request failed:', error?.message || error);
+      return json(res, 503, { error: 'The points could not be read or saved.' });
+    }
+  }
   /* Legacy credit route kept for older admin pages: "set" changes the account's allowance, "delta" grants or removes bonus credits. */
   if (req.method === 'POST' && path === '/api/admin/users/credits') {
     let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
@@ -1680,7 +1733,7 @@ async function cachedAnswers(email) {
   return answers;
 }
 /** Create the account on first sign-in, or record a returning sign-in. Never blocks login if storage is down. */
-async function recordSignIn(user, mode, { requireSignupConsent = false, termsAccepted = false } = {}) {
+async function recordSignIn(user, mode, { requireSignupConsent = false, termsAccepted = false, ref = '' } = {}) {
   if (!b2Ready()) {
     console.warn('Backblaze B2 is not configured; accounts are not being saved');
     return requireSignupConsent ? { authError: 'storage_unavailable' } : null;
@@ -1724,6 +1777,7 @@ async function recordSignIn(user, mode, { requireSignupConsent = false, termsAcc
     };
     await putJson(key, rec);
     await writeAdminAudit(user.email, 'login', user.email, 'success');
+    if (!old && !tombstone && mode === 'signup') await rewardReferral(user.email, ref);
     return rec;
     });
   } catch (e) {
@@ -2821,7 +2875,8 @@ http.createServer(async (req, res) => {
       if (site && mode === 'signup' && !termsAccepted) { res.writeHead(400); return res.end('Accept the Terms and Privacy Policy before creating an account.'); }
       const email = normEmail(u.searchParams.get('email'));
       if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { res.writeHead(400); return res.end('Enter a valid email address.'); }
-      const state = sign({ ext, site, mode, email, termsAccepted, n: crypto.randomUUID(), exp: Date.now() + 10 * 60e3 });
+      const ref = /^[a-f0-9]{10}$/.test(u.searchParams.get('ref') || '') ? u.searchParams.get('ref') : '';
+      const state = sign({ ext, site, mode, email, termsAccepted, ref, n: crypto.randomUUID(), exp: Date.now() + 10 * 60e3 });
       const params = new URLSearchParams({
         client_id: GOOGLE_CLIENT_ID, redirect_uri: REDIRECT, response_type: 'code',
         scope: 'openid email profile', state, prompt: 'select_account'
@@ -2852,7 +2907,7 @@ http.createServer(async (req, res) => {
       })).json();
       if (!info.email || !info.email_verified) return back(res, st, { error: 'unverified_email' });
       const user = { email: info.email, name: info.name || '', picture: info.picture || '' };
-      const account = await recordSignIn(user, st.mode, { requireSignupConsent: !!st.site, termsAccepted: !!st.termsAccepted });
+      const account = await recordSignIn(user, st.mode, { requireSignupConsent: !!st.site, termsAccepted: !!st.termsAccepted, ref: st.ref });
       if (account?.authError) return back(res, account.authError === 'account_not_found' ? { ...st, email: normEmail(user.email) } : st, { error: account.authError });
       if (account?.status === 'suspended') return back(res, st, { error: 'account_suspended' });
       return back(res, st, { token: sign({ ...user, accountId: account.accountId, sv: account.sessionVersion || 0, at: Date.now(), exp: Date.now() + 30 * 864e5 }), ...user });

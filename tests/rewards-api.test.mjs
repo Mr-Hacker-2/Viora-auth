@@ -119,7 +119,19 @@ test('rewards end to end through HTTP', { timeout: 90000 }, async (t) => {
       await Promise.all(Array.from({ length: 6 }, () => ask(user)));
       await settle(400);
       const r = await rewards(user);
-      assert.equal(r.data.points, 10); assert.equal(r.data.streak, 1); assert.equal(r.data.notice, null);
+      assert.equal(r.data.points, 15, 'only the three-question mission is added'); assert.equal(r.data.streak, 1); assert.equal(r.data.notice, null);
+    });
+
+    await t.test('4b. invite links pay a new sign-up, and only admins can manage points', async () => {
+      const code = (await rewards(user)).data.referral.code;
+      const made = await s.call('/api/auth/signup', { method: 'POST', body: { email: 'friend@example.test', password: 'a long test password', name: 'Friend', terms: true, ref: code } });
+      assert.equal(made.status, 200);
+      assert.equal((await rewards(made.data.token)).data.points, 20);
+      assert.equal((await rewards(user)).data.points, 35);
+      assert.equal((await s.call('/api/admin/rewards/user?email=friend@example.test', { token: user })).status === 200, false);
+      const cut = await s.call('/api/admin/rewards/adjust', { method: 'POST', token: boss, body: { email: 'friend@example.test', amount: -5, reason: 'test' } });
+      assert.equal(cut.status, 200); assert.equal(cut.data.rewards.points, 15);
+      assert.equal((await s.call('/api/admin/rewards/config', { token: boss })).data.config.referralPoints, 20);
     });
 
     await t.test('5. points belong to one account only', async () => {
