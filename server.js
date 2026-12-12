@@ -1475,6 +1475,22 @@ async function handleAdmin(req, res, u) {
       return json(res, 503, { error: 'The premium change could not be saved.' });
     }
   }
+  if (req.method === 'POST' && path === '/api/admin/users/points') {
+    let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }
+    const email = normEmail(body.email), amount = body.amount;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !Number.isInteger(amount) || amount < 1 || amount > 1e6) return json(res, 400, { error: 'Send a valid email and a whole number of points from 1 to 1,000,000.' });
+    if (!b2Ready()) return json(res, 503, { error: 'Account storage is not configured.' });
+    try {
+      if (!await getJson(userKey(email))) return json(res, 404, { error: 'User account was not found.' });
+      const points = await rewards.grant(email, amount);
+      await writeAdminAudit(actor, 'points_granted', email, 'success', { amount, balance: points });
+      return json(res, 200, { ok: true, email, added: amount, points });
+    } catch (error) {
+      console.error('[rewards] admin grant failed:', error?.message || error);
+      await writeAdminAudit(actor, 'points_granted', email, 'failed', { amount });
+      return json(res, 503, { error: 'The points could not be saved.' });
+    }
+  }
   /* Legacy credit route kept for older admin pages: "set" changes the account's allowance, "delta" grants or removes bonus credits. */
   if (req.method === 'POST' && path === '/api/admin/users/credits') {
     let body; try { body = await readBody(req, 2000); } catch { return json(res, 400, { error: 'Invalid request body.' }); }

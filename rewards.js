@@ -172,6 +172,13 @@ export function createRewardsService({ getJson, putJson, grantMembership, now = 
     });
   }
 
+  /** Administrator gift of points. Only the admin route calls this; it does not count as a day or touch the streak. */
+  async function grant(email, amount) {
+    const n = nonNeg(amount);
+    if (!n) throw new RewardError(400, 'invalid_amount', 'The amount must be a positive whole number.');
+    return withLock(email, () => creditLocked(email, n));
+  }
+
   /** Read the balance when the caller already holds this account's lock. */
   async function balanceLocked(email) {
     const state = await load(email);
@@ -218,5 +225,5 @@ export function createRewardsService({ getJson, putJson, grantMembership, now = 
     });
   }
 
-  return { ready, status, recordActivity, acknowledge, claim, withLock, balanceLocked, debitLocked, creditLocked };
+  return { ready, status, recordActivity, acknowledge, claim, grant, withLock, balanceLocked, debitLocked, creditLocked };
 }

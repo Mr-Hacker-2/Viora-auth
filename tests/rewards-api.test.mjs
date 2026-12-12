@@ -178,6 +178,18 @@ test('rewards end to end through HTTP', { timeout: 90000 }, async (t) => {
       assert.equal(state.claimed, true); assert.equal(state.canClaim, false);
     });
 
+    await t.test('admins can add points; members and bad amounts are refused', async () => {
+      const member = await s.signup('pia@example.test', 'Pia');
+      const give = (token, amount, email = 'pia@example.test') => s.call('/api/admin/users/points', { method: 'POST', token, body: { email, amount } });
+      assert.ok([401, 403].includes((await give(member, 500)).status));
+      assert.equal((await give(boss, -1)).status, 400);
+      assert.equal((await give(boss, 2.5)).status, 400);
+      assert.equal((await give(boss, 500, 'nobody@example.test')).status, 404);
+      const ok = await give(boss, 500);
+      assert.equal(ok.status, 200); assert.equal(ok.data.points, 500);
+      assert.equal((await s.call('/api/rewards?tz=UTC', { token: member })).data.points, 500);
+    });
+
     await t.test('9. a claim stacks on top of time the member already has', async () => {
       const member = await s.signup('mia@example.test', 'Mia');
       const g = await s.call('/api/admin/users/premium', { method: 'POST', token: boss, body: { email: 'mia@example.test', premium: true, days: 100 } });
