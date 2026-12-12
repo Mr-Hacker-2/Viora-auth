@@ -270,6 +270,7 @@ export function createCommunityService(deps) {
       replyTo: message.replyTo || null, threadId: message.threadId || '', reactions: message.reactions || {},
       attachments: (message.attachments || []).map(attachmentView),
       tasks: message.tasks || null, poll: message.poll || null, action: message.action || null,
+      regenerable: !!(message.ai && message.prompt && message.promptBy === me && !message.action && !message.tasks && !message.poll),
       private: !!message.privateTo
     };
   }
@@ -762,7 +763,8 @@ export function createCommunityService(deps) {
       attachments: [], createdAt: iso(now()), reactions: {}, ai: true,
       ...(extra.tasks ? { tasks: extra.tasks } : {}), ...(extra.poll ? { poll: extra.poll } : {}),
       ...(extra.action ? { action: extra.action } : {}), ...(extra.privateTo ? { privateTo: extra.privateTo } : {}),
-      ...(extra.threadId ? { threadId: extra.threadId } : {})
+      ...(extra.threadId ? { threadId: extra.threadId } : {}),
+      ...(extra.prompt ? { prompt: clean(extra.prompt, 2000), promptBy: me.id } : {})
     };
     await addMessageToScope(scopeType, scopeId, message);
     if (scopeType === 'channel') {
@@ -823,13 +825,13 @@ export function createCommunityService(deps) {
     } catch {}
   }
   async function runAI(me, scopeType, scopeId, content, community, channel, conversation, threadId) {
-    const say = (text, extra = {}) => postAI(me, scopeType, scopeId, text, { ...extra, threadId });
+    const say = (text, extra = {}) => postAI(me, scopeType, scopeId, text, { ...extra, threadId, ...(extra.noRegenerate ? {} : { prompt, promptBy: me.id }) });
     const prompt = clean(content.replace(/^\s*\/\s*(?:viora|ai)\b/i, '').replace(/@viora\b/gi, ''), 2000).trim();
     const scope = aiScope(scopeType, scopeId);
     const statusRecipients = scopeType === 'channel' && community && channel
       ? await recipientsForChannel(community, channel)
       : conversation ? conversation.members.map(m => m.id) : [me.id];
-    const status = state => emit(statusRecipients, 'ai-status', { ...scope, userId: me.id, state, label: state === 'thinking' ? 'Viora is reading this conversation' : 'Viora finished' });
+    const status = state => emit(statusRecipients, 'ai-status', { ...scope, userId: me.id, state });
     status('thinking');
     try {
       if (!prompt) {
@@ -895,7 +897,7 @@ export function createCommunityService(deps) {
           const notes = sources.map((s, i) => '[' + (i + 1) + '] ' + s.title + ' — ' + (s.snippet || '') + ' (' + s.url + ')').join('\n').slice(0, 6000);
           try { answer = generate ? await generate({ messages: [{ role: 'system', content: 'Summarize the sources for the request in under 200 words, with numbered citations [1], [2]. Do not add facts that are not in the sources.' }, { role: 'user', content: 'Request: ' + prompt + '\n\nSources:\n' + notes }], maxTokens: 700 }) : ''; } catch {}
           if (!answer) answer = sources.map((s, i) => '[' + (i + 1) + '] ' + s.title + ': ' + clean(s.snippet, 220)).join('\n');
-          await say(answer + '\n\n**Sources**\n' + sources.map((s, i) => '[' + (i + 1) + '] [' + clean(s.title, 90) + '](' + s.url + ')').join('\n'));
+          await say(answer + '\n\n**Sources**\n' + sources.map((s, i) => '[' + (i + 1) + '] [' + clean(s.title, 90) + '](' + s.url + ')').join('\n'), { noRegenerate: true });
           await aiDone(me, scopeType, scopeId, 'Viora finished your research');
           return;
         }
@@ -911,6 +913,38 @@ export function createCommunityService(deps) {
       catch (error) { answer = error?.message === 'not_configured' ? 'Viora AI is not configured on this server yet.' : 'I could not reach the AI service right now. Please try again.'; }
       await say(answer);
       await aiDone(me, scopeType, scopeId, 'Viora answered your question');
+    } finally {
+      status('done');
+    }
+  }
+  async function regenerateAI(me, body) {
+    const scopeType = body.scopeType === 'dm' ? 'dm' : 'channel';
+    const scopeId = clean(body.scopeId, 80);
+    const messageId = clean(body.messageId, 80);
+    if (!scopeId || !messageId) throw httpError(400, 'Choose a reply to regenerate.');
+    if (!rate(me.id, 'ai-regenerate', 6, 60e3)) throw httpError(429, 'Please wait a moment before regenerating again.');
+    const access = await scopeAccess(me, scopeType, scopeId);
+    if (!access) throw httpError(403, 'You cannot regenerate this reply.');
+    const key = scopeType === 'channel' ? K.messages(scopeId) : K.dmMessages(scopeId);
+    const box = await read(key, { messages: [] }, 3000);
+    const stored = box.messages.find(m => m.id === messageId && (!m.privateTo || m.privateTo === me.id));
+    if (!stored || !stored.ai || stored.deleted) throw httpError(404, 'That reply cannot be regenerated.');
+    if (!stored.prompt || stored.action || stored.tasks || stored.poll) throw httpError(400, 'This reply has a fixed result. Ask Viora again for a new one.');
+    if (stored.promptBy !== me.id) throw httpError(403, 'Only the person who asked can regenerate this reply.');
+    const status = state => emit(access.recipients, 'ai-status', { ...aiScope(scopeType, scopeId), userId: me.id, state });
+    status('thinking');
+    try {
+      let answer = '';
+      try { answer = await aiReply(me, scopeType, scopeId, stored.prompt, await recentContext(scopeType, scopeId, me.id, stored.threadId || '')); }
+      catch (error) {
+        if (error?.status === 503) throw error;
+        throw httpError(502, 'Viora could not write a new response. Your current answer is unchanged.');
+      }
+      answer = clean(answer, 8000);
+      if (!answer) throw httpError(502, 'Viora could not write a new response. Your current answer is unchanged.');
+      const updated = await updateAIMessage(me, stored, answer);
+      if (!updated) throw httpError(404, 'That reply cannot be regenerated.');
+      return { message: messageView(updated, me.id) };
     } finally {
       status('done');
     }
@@ -1498,6 +1532,7 @@ export function createCommunityService(deps) {
           return json(res, 200, { ok: true });
         }
       }
+      if (method === 'POST' && path === API + '/ai/regenerate') return json(res, 200, await regenerateAI(me, body));
       if (method === 'POST' && path === API + '/ai/confirm') {
         if (!['confirm', 'decline'].includes(body.decision)) return json(res, 400, { error: 'Choose confirm or decline.' });
         return json(res, 200, await confirmAction(me, body.actionId, body.decision));
